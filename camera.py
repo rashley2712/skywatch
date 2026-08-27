@@ -73,8 +73,8 @@ class camera:
 		try:
 			prefix = self.config.camera['util-prefix']
 		except:
-			prefix = "libcamera-still"
-		print("Taking exposure using libcamera-still...")
+			prefix = "libcamera"
+		print("Taking exposure using %s-still ..."%prefix)
 		cameraCommand = [ "%s-still"%prefix, "-o" , "%s"%filename ] 
 		self.savedFilename = filename
 		

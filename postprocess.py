@@ -119,6 +119,14 @@ if __name__ == "__main__":
 	
 	
 	args = parser.parse_args()
+
+	print("Some debug", flush=True)
+	import os
+	print("PYTHONPATH:", os.environ.get('PYTHONPATH'))
+	print("PATH:", os.environ.get('PATH'))
+	print("----", flush=True)
+
+
 	debug = args.debug
 	config = config.config(filename=args.config)
 	config.load()
