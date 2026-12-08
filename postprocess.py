@@ -1,423 +1,397 @@
-#!/usr/bin/env python
-import requests
+#!/usr/bin/env python3
 import argparse
+import glob
 import json
-import numpy
-import subprocess
+import logging
 import os
-import config, imagedata
+import socket
 import sys
-import PIL.Image
+from typing import Any, Dict, Optional, Tuple
+
+import numpy as np
 import PIL.ExifTags
-import time
+import PIL.Image
+from PIL import ImageDraw, ImageFont
 
-def plotHistoRGB(histogram):
-	import matplotlib.pyplot
-	matplotlib.pyplot.bar(numpy.arange(0,255), histogram[0], color='r', alpha=0.25)
-	matplotlib.pyplot.bar(numpy.arange(0,255), histogram[1], color='g', alpha=0.25)
-	matplotlib.pyplot.bar(numpy.arange(0,255), histogram[2], color='b', alpha=0.25)
-	matplotlib.pyplot.draw()
-	matplotlib.pyplot.show()
+import config as config_mod
+import imagedata as imagedata_mod
+from config import atomic_write_json
+from netclient import NetClient, OfflineQueue, default_queue_db_path, load_api_token
 
-def plotHistoL(histogram):
-	import matplotlib.pyplot
-	matplotlib.pyplot.bar(numpy.arange(0,256), histogram, color='k', alpha=0.25)
-	matplotlib.pyplot.draw()
-	matplotlib.pyplot.show()
+logger = logging.getLogger("skywatch.postprocess")
+
+MIN_EXPOSURE_SECONDS = 0.001
+MAX_EXPOSURE_SECONDS = 100.0
 
 
-def getHistoRGB(image):
-	histogram = image.histogram()
-
-	r_histo = histogram[0:255]
-	g_histo = histogram[256:511]
-	b_histo = histogram[512:767]
-
-	return (r_histo, g_histo, b_histo)
-
-def getHistoL(image):
-	histogram = image.histogram()
-
-	return (histogram)
+def get_histo_rgb(image: PIL.Image.Image) -> Tuple[list, list, list]:
+    histogram = image.histogram()
+    return (histogram[0:256], histogram[256:512], histogram[512:768])
 
 
-def debugOut(message):
-	if debug: print("DEBUG: %s"%message, flush=True)
+def get_histo_l(image: PIL.Image.Image) -> list:
+    return image.histogram()
 
 
-def information(message):
-	print(message, flush=True)
-
-def uploadMetadata(jsonData, URL):
-		success = False
-		information("Sending JSON payload to: %s"%URL)
-		try: 
-			response = requests.post(URL, json=jsonData)
-			responseJSON = json.loads(response.text)
-			print(json.dumps(responseJSON, indent=4))
-			if responseJSON['status'] == 'success': success = True
-			response.close()
-		except Exception as e: 
-			success = False
-			print(e, flush=True)
-				
-		print(success, flush=True)
-		return success
-
-
-def uploadToServer(imageFilename, URL):
-	destinationURL = URL
-	files = {'camera': open(imageFilename, 'rb')}
-	headers = { 'Content-type': 'image/jpeg'}
-	try:
-		response = requests.post(destinationURL, files=files)
-		information("skyWATCH server's response code: " + str(response.status_code))
-		response.close()
-	except Exception as e: 
-		information("error: " + repr(e))
-		return 
-	information("Uploaded image to %s\n"%destinationURL) 
-	return
-   
-def information(message):
-	print(message, flush=True)
-	return
-
-def renderText(image, imageData):
-	try:
-		from PIL import ImageFont
-		from PIL import ImageDraw 
-
-		text = "%s | sun: %.2f | moon: %.2f (%.2f%%)"%(imageData.timestamp, imageData.ephemeris['sunElevation'], imageData.ephemeris['moonElevation'], imageData.ephemeris['moonIllumination'])
-		print("Adding annotation:", text)
-		draw = ImageDraw.Draw(image)
-		size = image.size
-		if size[0]>3000: fontSize = 54
-		else: fontSize = 26
-		font = ImageFont.truetype("DejaVuSans.ttf", fontSize)
-		w = draw.textlength(text, font=font)
-		h = fontSize * 1
-		W, H = image.size
-		draw.text(((W-w)/2,0), text, (255,255,255), font=font)
-
-	except Exception as e:
-		print("Unable to render text")
-		print(e)
-
-	return image
+def extract_exif_exposure(image: PIL.Image.Image) -> Optional[float]:
+    try:
+        exif = image.getexif()
+        if not exif:
+            return None
+        # Check standard IFD0 and Exif sub-IFD (0x8769)
+        for tag_id, value in exif.items():
+            if PIL.ExifTags.TAGS.get(tag_id) == "ExposureTime":
+                return float(value)
+        if hasattr(exif, "get_ifd"):
+            exif_ifd = exif.get_ifd(0x8769)
+            if exif_ifd:
+                for tag_id, value in exif_ifd.items():
+                    if PIL.ExifTags.TAGS.get(tag_id) == "ExposureTime":
+                        return float(value)
+    except Exception as exc:
+        logger.debug("EXIF exposure extraction failed: %s", exc)
+    return None
 
 
-	
+def compute_night_exposure(exp_time: float, median: float) -> Tuple[float, bool]:
+    base_exp = max(MIN_EXPOSURE_SECONDS, float(exp_time)) if exp_time > 0 else 1.0
+    new_exp = base_exp
+    retake = False
+
+    if median > 240:
+        new_exp = base_exp * 0.50
+        retake = True
+    elif median > 200:
+        new_exp = base_exp * 0.75
+    elif median > 120:
+        new_exp = base_exp * 0.90
+    elif median < 60:
+        new_exp = base_exp * 2.50
+        retake = True
+    elif median < 90:
+        new_exp = base_exp * 1.25
+
+    if new_exp > MAX_EXPOSURE_SECONDS:
+        new_exp = MAX_EXPOSURE_SECONDS
+        retake = False
+    elif new_exp < MIN_EXPOSURE_SECONDS:
+        new_exp = MIN_EXPOSURE_SECONDS
+        retake = False
+
+    return round(new_exp, 4), retake
+
+
+def render_text(image: PIL.Image.Image, image_data: Any) -> PIL.Image.Image:
+    try:
+        ephem_data = getattr(image_data, "ephemeris", {}) or {}
+        text = "%s | sun: %.2f | moon: %.2f (%.2f%%)" % (
+            getattr(image_data, "timestamp", ""),
+            float(ephem_data.get("sunElevation", 0.0)),
+            float(ephem_data.get("moonElevation", 0.0)),
+            float(ephem_data.get("moonIllumination", 0.0)),
+        )
+        draw = ImageDraw.Draw(image)
+        width, _ = image.size
+        font_size = 54 if width > 3000 else 26
+        try:
+            font = ImageFont.truetype("DejaVuSans.ttf", font_size)
+        except OSError:
+            font = ImageFont.load_default()
+        text_width = draw.textlength(text, font=font)
+        draw.text(((width - text_width) / 2, 0), text, (255, 255, 255), font=font)
+    except Exception as exc:
+        logger.warning("Unable to render annotation text: %s", exc)
+    return image
+
+
+def default_exposure_state_path(cfg: Any) -> str:
+    cam_cfg = getattr(cfg, "camera", {}) or {}
+    if isinstance(cam_cfg, dict) and cam_cfg.get("exposureStatePath"):
+        return cam_cfg["exposureStatePath"]
+    run_dir = "/run/skywatch"
+    if os.path.isdir(run_dir) and os.access(run_dir, os.W_OK):
+        return os.path.join(run_dir, "exposure_state.json")
+    return "/tmp/skywatch_exposure_state.json"
+
+
+class ImageProcessor:
+    """In-process skycam image post-processor (eliminates per-frame Python subprocess overhead)."""
+
+    def __init__(
+        self,
+        cfg: Any,
+        net_client: Optional[NetClient] = None,
+        offline_queue: Optional[OfflineQueue] = None,
+        state_path: Optional[str] = None,
+        hostname: Optional[str] = None,
+    ):
+        self.config = cfg
+        self.hostname = hostname or getattr(cfg, "identity", None) or socket.gethostname()
+        self.net_client = net_client
+        self.offline_queue = offline_queue
+        self.state_path = state_path or default_exposure_state_path(cfg)
+        self._balance_cache: Optional[np.ndarray] = None
+        self._suggested_texp: float = self._load_initial_texp()
+
+    def _load_initial_texp(self) -> float:
+        if os.path.isfile(self.state_path):
+            try:
+                with open(self.state_path, "rt", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                val = float(data.get("suggestedTexp", 0))
+                if MIN_EXPOSURE_SECONDS <= val <= MAX_EXPOSURE_SECONDS:
+                    return val
+            except Exception as exc:
+                logger.warning("Could not read exposure state %s: %s", self.state_path, exc)
+        cam_cfg = getattr(self.config, "camera", {}) or {}
+        try:
+            val = float(cam_cfg.get("suggestedTexp", 1.0))
+            return max(MIN_EXPOSURE_SECONDS, min(MAX_EXPOSURE_SECONDS, val))
+        except (TypeError, ValueError):
+            return 1.0
+
+    def get_suggested_texp(self) -> float:
+        return self._suggested_texp
+
+    def set_suggested_texp(self, value: float) -> None:
+        clamped = round(max(MIN_EXPOSURE_SECONDS, min(MAX_EXPOSURE_SECONDS, float(value))), 4)
+        self._suggested_texp = clamped
+        if isinstance(getattr(self.config, "camera", None), dict):
+            self.config.camera["suggestedTexp"] = clamped
+        try:
+            atomic_write_json(self.state_path, {"suggestedTexp": clamped})
+        except OSError as exc:
+            logger.warning("Failed to persist exposure state to %s: %s", self.state_path, exc)
+
+    def _apply_deflat(self, image: PIL.Image.Image) -> PIL.Image.Image:
+        proc_cfg = getattr(self.config, "processor", {}) or {}
+        if not proc_cfg.get("enableDeflat", False):
+            return image.copy()
+
+        balance_cfg = proc_cfg.get("balance", {})
+        if not all(k in balance_cfg and os.path.isfile(balance_cfg[k]) for k in ("r", "g", "b")):
+            logger.warning("Deflat enabled but balance .npy files missing; skipping deflat")
+            return image.copy()
+
+        rgb_arr = np.asarray(image.convert("RGB"), dtype=np.float32)
+        h, w, _ = rgb_arr.shape
+        if self._balance_cache is None or self._balance_cache.shape != (h, w, 3):
+            br = np.load(balance_cfg["r"]).reshape((h, w)).astype(np.float32)
+            bg = np.load(balance_cfg["g"]).reshape((h, w)).astype(np.float32)
+            bb = np.load(balance_cfg["b"]).reshape((h, w)).astype(np.float32)
+            stacked = np.stack([br, bg, bb], axis=-1)
+            stacked[stacked == 0] = 1.0
+            self._balance_cache = stacked
+
+        corrected = np.clip(np.rint(rgb_arr / self._balance_cache), 0, 255).astype(np.uint8)
+        return PIL.Image.fromarray(corrected, mode="RGB")
+
+    def _resolve_upload_urls(self) -> Tuple[str, str]:
+        proc_cfg = getattr(self.config, "processor", {}) or {}
+        cam_cfg = getattr(self.config, "camera", {}) or {}
+        upload_url = proc_cfg.get("cameraUploadURL") or cam_cfg.get("cameraUploadURL") or "http://localhost:8080/pictureupload"
+        if str(cam_cfg.get("local", "false")).lower() == "true" and cam_cfg.get("localURL"):
+            upload_url = cam_cfg["localURL"]
+        meta_url = upload_url[: upload_url.rfind("/")] + "/imagedata"
+        return upload_url, meta_url
+
+    def drain_queued_images(self) -> None:
+        if self.offline_queue is None or self.net_client is None:
+            return
+        pending = self.offline_queue.peek_images(limit=5)
+        for item in pending:
+            row_id = item["id"]
+            web_file = item["web_filename"]
+            if not item["image_uploaded"]:
+                if not os.path.isfile(web_file):
+                    logger.warning("Dropping queued image with missing file: %s", web_file)
+                    self.offline_queue.delete_image_id(row_id)
+                    continue
+                if not self.net_client.upload_image(web_file, item["upload_url"]):
+                    break
+                self.offline_queue.mark_image_uploaded(row_id)
+
+            if self.net_client.post_json(item["meta_url"], item["meta_payload"]):
+                self.offline_queue.delete_image_id(row_id)
+            else:
+                break
+
+    def process(self, raw_filename: str, test_mode: bool = False) -> Dict[str, Any]:
+        cam_cfg = getattr(self.config, "camera", {}) or {}
+        proc_cfg = getattr(self.config, "processor", {}) or {}
+
+        json_dir = cam_cfg.get("JSONpath", os.path.dirname(raw_filename))
+        base_stem = os.path.splitext(os.path.basename(raw_filename))[0]
+        json_filename = os.path.join(json_dir, f"{base_stem}.json")
+
+        image_data = imagedata_mod.imagedata(debug=False)
+        image_data.setFilename(json_filename)
+        image_data.load()
+
+        with PIL.Image.open(raw_filename) as opened:
+            image = opened.copy()
+
+        ext = os.path.splitext(getattr(image_data, "filename", raw_filename))[1].lower()
+        if not hasattr(image_data, "encoding"):
+            encoding = "png" if ext == ".png" else "jpg"
+            image_data.setProperty("encoding", encoding)
+        else:
+            encoding = image_data.encoding
+
+        try:
+            exp_time = float(image_data.exposure)
+        except (AttributeError, TypeError, ValueError):
+            exp_time = -1.0
+
+        if exp_time == -1.0 and encoding == "jpg":
+            exif_exp = extract_exif_exposure(image)
+            if exif_exp is not None:
+                exp_time = exif_exp
+
+        width, height = image.size
+        image_data.setProperty("width", width)
+        image_data.setProperty("height", height)
+        if getattr(image_data, "mode", "day") == "night":
+            image_data.setProperty("exposure", round(exp_time, 2))
+        else:
+            image_data.setProperty("exposure", exp_time)
+        image_data.save()
+
+        retake_now = False
+        if getattr(image_data, "mode", "day") == "night":
+            left = int(width / 2 - width / 8)
+            right = int(width / 2 + width / 8)
+            upper = int(height / 2 - height / 8)
+            lower = int(height / 2 + height / 8)
+            cropped = image.crop((left, upper, right, lower)).convert("L")
+            arr = np.asarray(cropped, dtype=np.uint8)
+            median_val = float(np.median(arr))
+            mean_val = float(np.mean(arr))
+            logger.info(
+                "Night stats: median=%.1f mean=%.1f min=%d max=%d",
+                median_val,
+                mean_val,
+                int(arr.min()),
+                int(arr.max()),
+            )
+            new_exp, retake_now = compute_night_exposure(exp_time, median_val)
+            self.set_suggested_texp(new_exp)
+            logger.info("Updated suggestedTexp: %.4fs -> %.4fs (retake=%s)", exp_time, new_exp, retake_now)
+
+        if retake_now:
+            return {"retake": True, "suggestedTexp": self._suggested_texp}
+
+        processed = self._apply_deflat(image)
+
+        if proc_cfg.get("enableDeflat", False) and proc_cfg.get("processedpath"):
+            os.makedirs(proc_cfg["processedpath"], exist_ok=True)
+            processed_filename = os.path.join(proc_cfg["processedpath"], os.path.basename(raw_filename))
+            processed.save(processed_filename)
+
+        # Apply web transforms to the processed image (fixes bug where deflat never reached web)
+        web_image = processed
+        transforms = proc_cfg.get("web") or cam_cfg.get("transformations") or {}
+        if "rotate" in transforms:
+            web_image = web_image.rotate(transforms["rotate"])
+        if "resize" in transforms:
+            factor = float(transforms["resize"])
+            new_size = (max(1, int(web_image.width * factor)), max(1, int(web_image.height * factor)))
+            web_image = web_image.resize(new_size, PIL.Image.Resampling.LANCZOS)
+
+        if getattr(self.config, "bandwidthlimited", 0) == 1 and web_image.width > 1014:
+            scale = 1014.0 / web_image.width
+            web_image = web_image.resize(
+                (1014, max(1, int(web_image.height * scale))),
+                PIL.Image.Resampling.LANCZOS,
+            )
+            image_data.setProperty("resized", True)
+            image_data.setProperty("width", web_image.width)
+            image_data.setProperty("height", web_image.height)
+            image_data.save()
+
+        web_image = render_text(web_image, image_data)
+
+        web_path = proc_cfg.get("webPath", os.path.dirname(raw_filename))
+        os.makedirs(web_path, exist_ok=True)
+        web_filename = os.path.join(web_path, os.path.basename(raw_filename))
+        web_image.save(web_filename, quality=88, optimize=True)
+
+        uploaded = False
+        if not test_mode and self.net_client is not None:
+            self.drain_queued_images()
+            upload_url, meta_url = self._resolve_upload_urls()
+            tmstp = str(image_data._json.get("timestamp", ""))
+            if len(tmstp) >= 15 and "_" in tmstp:
+                reformatted_ts = f"{tmstp[0:4]}-{tmstp[4:6]}-{tmstp[6:8]} {tmstp[9:11]}:{tmstp[11:13]}:{tmstp[13:15]}"
+            else:
+                reformatted_ts = tmstp
+
+            meta_payload = {
+                "timestamp": reformatted_ts,
+                "hostname": self.hostname,
+                "filename": os.path.basename(web_filename),
+                "json": image_data._json,
+            }
+
+            img_ok = self.net_client.upload_image(web_filename, upload_url)
+            meta_ok = False
+            if img_ok:
+                meta_ok = self.net_client.post_json(meta_url, meta_payload)
+            if img_ok and meta_ok:
+                uploaded = True
+            elif self.offline_queue is not None:
+                logger.warning("Queuing failed image/metadata upload for later retry: %s", web_filename)
+                self.offline_queue.enqueue_image(
+                    web_filename=web_filename,
+                    upload_url=upload_url,
+                    meta_url=meta_url,
+                    meta_payload=meta_payload,
+                    image_uploaded=img_ok,
+                )
+
+        return {
+            "retake": False,
+            "webFilename": web_filename,
+            "uploaded": uploaded,
+            "suggestedTexp": self._suggested_texp,
+        }
+
+
+def find_latest_image(camera_path: str) -> str:
+    candidates = []
+    for ext in ("jpg", "jpeg", "png"):
+        for path in glob.glob(os.path.join(camera_path, f"*.{ext}")):
+            candidates.append((os.path.getmtime(path), path))
+    if not candidates:
+        raise FileNotFoundError(f"No image files found in {camera_path}")
+    candidates.sort(key=lambda item: item[0])
+    return candidates[-1][1]
+
+
 if __name__ == "__main__":
-	parser = argparse.ArgumentParser(description='Performs post processing of the skycam images.')
-	parser.add_argument('-t', '--cadence', type=int, default=5, help='Cadence in seconds.' )
-	parser.add_argument('-f', '--filename', type=str, default="latest", help='Filename to process (or look for the latest).' )
-	parser.add_argument('-c', '--config', type=str, default='/home/skywatch/code/skywatch/local.cfg', help='Config file.' )
-	parser.add_argument('--debug', action="store_true", default=False, help='Add debug information to the output.' )
-	parser.add_argument('--test', action="store_true", default=False, help='Test mode. Don''t upload any data.' )
-	parser.add_argument('--display', action="store_true", default=False, help='Show preview and graphs.' )
-	
-	
-	args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    parser = argparse.ArgumentParser(description="Performs post processing of skycam images.")
+    parser.add_argument("-f", "--filename", type=str, default="latest", help="Filename to process or 'latest'.")
+    parser.add_argument("-c", "--config", type=str, required=True, help="Config file.")
+    parser.add_argument("--debug", action="store_true", default=False, help="Enable debug logging.")
+    parser.add_argument("--test", action="store_true", default=False, help="Test mode (do not upload).")
+    args = parser.parse_args()
 
-	print("Some debug", flush=True)
-	import os
-	print("PYTHONPATH:", os.environ.get('PYTHONPATH'))
-	print("PATH:", os.environ.get('PATH'))
-	print("----", flush=True)
+    if args.debug:
+        logging.getLogger().setLevel(logging.DEBUG)
 
+    cfg = config_mod.config(filename=args.config, debug=args.debug)
+    cfg.load()
+    target_file = find_latest_image(cfg.camera["outputpath"]) if args.filename == "latest" else args.filename
 
-	debug = args.debug
-	config = config.config(filename=args.config)
-	config.load()
-	debugOut(config.getProperties())
-	retakeNow = False
-
-	if args.filename == "latest":
-		# Generate the list of files in the specified folder
-		cameraPath = config.camera['outputpath']
-		debugOut("Looking for the most recent file in %s"%cameraPath)
-		import glob
-		types = [ 'jpg', 'png' ]
-		fileCollection = []
-		for t in types:
-			listing = glob.glob(cameraPath + "/*." + t)
-			for f in listing:
-				fdict = { "filename": os.path.join(cameraPath, f), "timestamp": os.path.getmtime(os.path.join(cameraPath, f))}
-				fileCollection.append(fdict)
-
-		fileCollection.sort(key=lambda item: item['timestamp'])
-		imageFile = fileCollection[-1]
-		debugOut("Most recent: %s"%imageFile)
-	else:
-		imageFile = { "filename": args.filename } 
-
-	imageData = imagedata.imagedata(debug = False)
-	JSONFilename = os.path.join(config.camera["JSONpath"], os.path.splitext(imageFile["filename"].split('/')[-1])[0] + ".json")
-	print("JSONFilename:", JSONFilename)
-	imageData.setFilename(JSONFilename)
-	imageData.load()
-	imageData.show()
-	
-	image = PIL.Image.open(imageFile["filename"])
-	if args.display: 
-		print("Rendering a preview to the X-session ... will take about 30s")
-		image.show()
-
-	try: 
-		encoding = imageData.encoding
-	except AttributeError:
-		if (os.path.splitext(imageData.filename)[1] == ".jpg") or (os.path.splitext(imageData.filename)[1] == ".jpeg"): 
-			imageData.setProperty("encoding", "jpg")
-			encoding="jpg"
-		if (os.path.splitext(imageData.filename)[1] == ".png"): 
-			imageData.setProperty("encoding", "png")
-			encoding="png"
-
-	try: 
-		expTime = float(imageData.exposure)
-	except AttributeError:
-		expTime = -1
-		print("JSON does not contain the exposure time.", flush=True)
-
-	def showTags(tags):
-		for key in tags.keys():
-			print(PIL.ExifTags.TAGS[key], tags[key])
-
-	def getExposure(exif):
-		for key in exif.keys():
-			if PIL.ExifTags.TAGS[key] == "ExposureTime": return float(exif[key])
-
-	if expTime==-1 and encoding == "jpg":
-		exif_data = image._getexif()
-		if exif_data is not None:
-			print(str(exif_data))
-			showTags(exif_data)
-			expTime = getExposure(exif_data)
-			debugOut("EXIF: expTime: %.4f"%expTime)	
-		
-	imageData.setProperty("exposure", expTime)
-	
-	size = image.size
-	imageData.setProperty("width", size[0])
-	imageData.setProperty("height", size[1])
-	debugOut("size: %s"%str(size))
-	(width, height) = size
-	
-	debugOut("Exposure time is %.4f seconds"%(expTime))
-	if imageData.mode=="night":
-		imageData.setProperty("exposure", round(expTime, 2))
-	debugOut("Bands: %s"%str(image.getbands()))
-
-	imageData.save()		
-
-	if imageData.mode == "night":
-	#if True:
-		# Choose the central 12% of the image
-		left = int( width/2 - width/8)
-		right = int( width/2 + width/8)
-		upper = int( height/2 - height/8)
-		lower = int( height/2 + height/8)
-		
-		histogram = getHistoRGB(image)
-		if args.display: plotHistoRGB(histogram)
-		croppedImage = image.crop((left, upper, right, lower))
-		croppedImage = croppedImage.convert('L')
-		data = croppedImage.getdata()
-		
-		histogram = getHistoL(croppedImage)
-		if args.display: plotHistoL(histogram)
-		peak = numpy.argmax(histogram)
-		median = numpy.median(data)
-		mean = numpy.mean(data)
-		min = numpy.min(data)
-		max = numpy.max(data)
-		print("Peak: %d, Median: %d, Mean: %.1f, Min: %d, Max: %d"%(peak, median, mean, min, max), flush=True)
-
-		newExpTime = expTime
-		if median > 240: 
-			newExpTime = expTime * 0.50
-			information("image is quite saturated, suggesting exposure goes from %.4f to %.4f seconds."%(expTime, newExpTime))
-			retakeNow = True
-		elif median>200:
-			newExpTime = expTime * 0.75
-			information("image is little bit saturated, suggesting exposure goes from %.4f to %.4f seconds."%(expTime, newExpTime))
-		elif median>120:
-			newExpTime = expTime * 0.9
-			information("image is little bit saturated, suggesting exposure goes from %.4f to %.4f seconds."%(expTime, newExpTime))
-
-		if median <60: 
-			newExpTime = expTime * 2.5
-			information("image is a quite under-exposed, suggesting exposure goes from %.4f to %.4f seconds."%(expTime, newExpTime))
-			retakeNow = True
-		elif median <90: 
-			newExpTime = expTime * 1.25
-			information("image is a little under-exposed, suggesting exposure goes from %.4f to %.4f seconds."%(expTime, newExpTime))
-		
-		# Never go over 100 seconds
-		if newExpTime > 100: 
-			newExpTime = 100
-			retakeNow = False
-			print("Requested exposure out of bounds >100s.", flush=True)
-
-		config.camera['suggestedTexp'] = round(newExpTime,4)
-		config.save()
-		
-	if retakeNow:
-		print("retake requested", flush=True)
-		sys.exit(1)
-	
-
-	if imageData.mode=="nightdkjlfkldf":
-		print("Performing a de-flat process.")
-		# Process the balance frame
-
-		# Split the image into RGB
-		r_data = numpy.array(list(image.getdata(band=0)), dtype="uint8")
-		g_data = numpy.array(list(image.getdata(band=1)), dtype="uint8")
-		b_data = numpy.array(list(image.getdata(band=2)), dtype="uint8")
-		print("Split the raw image into [R, G, B] bands.")
-		
-		# Load the numpy data
-		balance = numpy.load(config.processor["balance"]["r"])
-		print("Loaded the r-band balance data.")
-		r_data = r_data / balance
-		
-		balance = numpy.load(config.processor["balance"]["g"])
-		print("Loaded the g-band balance data.")
-		g_data = g_data / balance
-		
-		balance = numpy.load(config.processor["balance"]["b"])
-		b_data = b_data / balance
-		print("Loaded the b-band balance data.")
-		
-		# Re-construct the image
-		processed_r = r_data.clip(0,255)
-		processed_r = numpy.rint(processed_r)
-		processed_r = numpy.array(processed_r, dtype="uint8")
-		processed_r = numpy.reshape(processed_r, (size[1], size[0]))
-
-		processed_g = g_data.clip(0,255)
-		processed_g = numpy.rint(processed_g)
-		processed_g = numpy.array(processed_g, dtype="uint8")
-		processed_g = numpy.reshape(processed_g, (size[1], size[0]))
-
-		processed_b = b_data.clip(0,255)
-		processed_b = numpy.rint(processed_b)
-		processed_b = numpy.array(processed_b, dtype="uint8")
-		processed_b = numpy.reshape(processed_b, (size[1], size[0]))
-
-		processed_r = PIL.Image.fromarray(processed_r, mode=None)
-		processed_g = PIL.Image.fromarray(processed_g, mode=None)
-		processed_b = PIL.Image.fromarray(processed_b, mode=None)
-		processed = PIL.Image.merge("RGB", (processed_r, processed_g, processed_b))
-	else:
-		print("Not performing a de-flat process.")
-		processed = image.copy()		
-	processedPath = config.processor['processedpath']
-	filename = imageData.filename
-	processedFilename = os.path.join(processedPath, filename)
-	processed.save(processedFilename)
-	print("Save processed image to %s"%processedFilename)
-	
-
-	print("Preparing the image for web upload.", flush = True)
-	# Apply any transformations needed for the web version of the image
-	try: 
-		transforms = config.processor['web']
-		for t in transforms.keys():
-			if t=="rotate" : 
-				image = image.rotate(transforms[t])
-				print("Rotating the image by", transforms[t], "degrees.", flush=True)
-			if t=="resize" :
-				factor = transforms[t]
-				(width, height) = (int(image.width * factor), int(image.height * factor))
-				image = image.resize( (width, height) )
-				print("Resizing the image by a factor of", transforms[t], flush=True)	
-	except KeyError:
-		print("Transform: No transformations to apply...", flush=True)
-	
-	uploadURL = config.processor["cameraUploadURL"]
-	webPath = config.processor["webPath"]
-		
-	# Render the annotations onto the image
-	image = renderText(image, imageData)
-	# Write the annotated image
-	webFilename = os.path.join(webPath, imageFile['filename'].split('/')[-1])
-	imageFile['webFilename'] = webFilename
-	print(imageFile)
-	image.save(imageFile['webFilename'])
-
-	lowBandwidth = False
-	try:
-		if config.bandwidthlimited==1: 
-			print("Upload bandwidth is limited. We will re-scale the image.", flush=True)
-			lowBandwidth = True
-	except AttributeError:
-		print("Assuming full upload bandwidth is available.", flush=True)
-
-	
-	if lowBandwidth:
-		if imageFile['filename'].find('small')!=-1:
-			print("Filename already contains the word 'small' ... not resizing.")
-		else:
-			newFilename = imageFile['filename'].split('.')[0] + "_small.jpg"
-			imageData.setFilename(os.path.splitext(newFilename)[0] + ".json")
-			imageData.setProperty("resized", True)
-			imageData.setProperty("width", int(size[0]/4))
-			imageData.setProperty("height", int(size[1]/4))
-			scaleCommand = ["convert", imageFile['filename'], '-resize', '1014', newFilename]
-			#scaleCommand.append()
-			commandLine =""
-			for s in scaleCommand:
-				commandLine+= s + " "
-			print("Running:", commandLine, flush=True)
-			subprocess.call(scaleCommand)
-			# Reload the re-scaled image
-			image = Image.open(newFilename)
-			imageFile['filename'] = newFilename
-			imageData.setProperty("file", os.path.basename(newFilename))
-			imageData.save()
-		
-
-	sizeinBytes = os.path.getsize(imageFile['filename'])
-	information("Image size is: %s %.2f kb"%(str(image.size), sizeinBytes/1024))
-	# If upload is set... upload to skyWATCH server
-	# args.test = True
-	if not args.test: 
-		#uploadMetadata(imageData.getJSON(), config.imagedataURL)
-		URL = config.processor['cameraUploadURL']
-		try: 
-			if config.camera['local'] == "true":
-				URL = config.camera['localURL']
-		except AttributeError:
-			URL = "http://localhost:8080/pictureupload"
-		uploadToServer(imageFile['webFilename'], URL)	
-		time.sleep(3)
-		# Upload the image meta data to the BigQuery table
-		metaURL = URL[0:URL.rfind("/")] + "/imagedata"
-		print("Uploading image meta data to %s"%metaURL)
-		tmstp = imageData._json['timestamp']
-		reformattedTimestamp = "%s-%s-%s %s:%s:%s"%(tmstp[0:4], tmstp[4:6], tmstp[6:8], tmstp[9:11], tmstp[11:13], tmstp[13:15])
-		import socket
-		hostname = socket.gethostname()
-		postData = { "timestamp" : reformattedTimestamp, "hostname" : hostname, "filename" : imageData._json['filename']}
-		postData['json'] = imageData._json
-		success = False
-		try: 
-			response = requests.post(metaURL, json=postData)
-			print("Server status code: ", response.status_code, flush=True)
-			if (response.status_code!=200): 
-				print("Data not uploaded.")
-				success = False
-			responseJSON = json.loads(response.text)
-			print("Response from skywatch server:", responseJSON['status'], flush=True)
-			if responseJSON['status'] == 'OK': success = True
-			response.close()
-		except Exception as e: 
-			success = False
-			print(e, flush=True)
-		
-
-	
-	
+    token = load_api_token(cfg._json)
+    client = NetClient(token=token)
+    queue = OfflineQueue(default_queue_db_path(cfg._json))
+    try:
+        processor = ImageProcessor(cfg, net_client=client, offline_queue=queue)
+        result = processor.process(target_file, test_mode=args.test)
+        if result.get("retake"):
+            print("retake requested", flush=True)
+            sys.exit(1)
+    finally:
+        client.close()

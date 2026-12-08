@@ -1,0 +1,11 @@
+[Unit]
+Description=Run skyWATCH diagnostics on boot and hourly
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=1h
+RandomizedDelaySec=60s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

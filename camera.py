@@ -1,306 +1,273 @@
-#!/usr/bin/env python
-import signal, sys, argparse, time, datetime, threading, os, json, subprocess, socket
-import config, ephemeris
-import pprint
-#from picamera2 import Picamera2
+#!/usr/bin/env python3
+import argparse
+import datetime
+import json
+import logging
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+import config as config_mod
+import ephemeris as ephemeris_mod
+import imagedata as imagedata_mod
+from netclient import NetClient, OfflineQueue, default_queue_db_path, load_api_token
+from postprocess import ImageProcessor
+
+logger = logging.getLogger("skywatch.camera")
+
+ACT_LED_PATH = "/sys/class/leds/ACT/brightness"
+MAX_RETAKES_PER_CYCLE = 2
 
 
-def debugOut(message):
-	if debug: print("DEBUG: %s"%message, flush=True)
+def switch_act_led(state):
+    """Toggle the Pi ACT LED via sysfs (uses udev permissions; fails silently if unavailable)."""
+    value = "255\n" if state else "0\n"
+    try:
+        if os.path.exists(ACT_LED_PATH):
+            with open(ACT_LED_PATH, "wt", encoding="utf-8") as fh:
+                fh.write(value)
+    except OSError as exc:
+        logger.debug("ACT LED sysfs write skipped (%s): %s", ACT_LED_PATH, exc)
 
-def switchLED(state, installPath):
-	if state: 
-		information("Switching ACT LED on.")
-		subprocess.call( [os.path.join(installPath, "ledon.bash")])
-	else:
-		information("Switching ACT LED off")
-		subprocess.call( [os.path.join(installPath, "ledoff.bash")])
 
-def getMostRecentExposureTime():
-	# Generate the list of files in the specified folder
-	cameraPath = config.camera['outputpath']
-	debugOut("Looking for the most recent file in %s"%cameraPath)
-	import glob
-	types = [ 'json' ]
-	fileCollection = []
-	for t in types:
-		listing = glob.glob(cameraPath + "/*." + t)
-		for f in listing:
-			fdict = { "filename": os.path.join(cameraPath, f), "timestamp": os.path.getmtime(os.path.join(cameraPath, f))}
-			fileCollection.append(fdict)
+def resolve_camera_binary(cfg_camera):
+    """Support both rpicam-still (Debian 13) and libcamera-still (older Raspberry Pi OS)."""
+    configured_prefix = cfg_camera.get("util-prefix")
+    candidates = []
+    if configured_prefix:
+        candidates.append(f"{configured_prefix}-still")
+    candidates.extend(["rpicam-still", "libcamera-still"])
 
-	fileCollection.sort(key=lambda item: item['timestamp'])
-	imageFile = fileCollection[-1]
-	debugOut("Most recent: %s"%imageFile)
+    for binary in candidates:
+        resolved = shutil.which(binary)
+        if resolved:
+            return resolved
+    return f"{configured_prefix or 'rpicam'}-still"
+
 
 class camera:
-	def __init__(self, config, installPath, configFile):
-		self.status = "init"
-		try:
-			self.width = int(config.camera['width'])
-		except KeyError:
-			self.width = 0
-		try:	
-			self.height = int(config.camera['height'])
-		except KeyError:
-			self.height = 0
-		self.logData = {}
-		self.monitorCadence = config.camera['cadence']
-		self.outputpath = config.camera['outputpath']
-		self.name = config.camera['name']
-		self.status = "idle"
-		self.installPath = installPath
-		self.configFile = configFile
-		self.hostname = "unknown"
-		self.config = config
-		self.savedFilename = "test.jpg"
+    def __init__(self, cfg, installPath, configFile, net_client=None, offline_queue=None, processor=None):
+        self.status = "init"
+        cam_cfg = cfg.camera
+        self.width = int(cam_cfg.get("width", 0))
+        self.height = int(cam_cfg.get("height", 0))
+        self.logData = {}
+        self.monitorCadence = float(cam_cfg["cadence"])
+        self.outputpath = cam_cfg["outputpath"]
+        self.name = cam_cfg.get("name", "camera")
+        self.installPath = installPath
+        self.configFile = configFile
+        self.hostname = getattr(cfg, "identity", socket.gethostname())
+        self.config = cfg
+        self.savedFilename = ""
+        self.mode = "day"
+        self.ephemeris = None
+        self._stop_event = threading.Event()
+        self.monitorThread = None
 
-	def setHostname(self, hostname):
-		self.hostname = hostname
+        self.processor = (
+            processor
+            if processor is not None
+            else ImageProcessor(
+                cfg,
+                net_client=net_client,
+                offline_queue=offline_queue,
+                hostname=self.hostname,
+            )
+        )
+        self.status = "idle"
 
-	def attachEphem(self, ephemeris):
-		self.ephemeris = ephemeris
+    def setHostname(self, hostname):
+        self.hostname = hostname
+        self.processor.hostname = hostname
 
-	def takeImage(self, sunMoon, filename="default"):
-		now = datetime.datetime.now()
-		timeString = now.strftime("%Y%m%d_%H%M%S")
-		self.logData['timestamp'] = timeString
-		if filename=="default":
-			filename = os.path.join(self.outputpath, "%s_%s.jpg"%(self.hostname, timeString))
-		self.status = "exposing"
-		self.config.load()	
-		# deal with new os using rpicam, rather than libcamera
-		try:
-			prefix = self.config.camera['util-prefix']
-		except:
-			prefix = "libcamera"
-		print("Taking exposure using %s-still ..."%prefix)
-		cameraCommand = [ "%s-still"%prefix, "-o" , "%s"%filename ] 
-		self.savedFilename = filename
-		
-		information("sunMoon: " + json.dumps(sunMoon))
-		#sunMoon['night'] = True
-		if sunMoon['night']:
-			# picam-still -o long_exposure.jpg --shutter 100000000 --gain 1 --awbgains 1,1 --immediate
-			self.mode = "night"
-			texp = self.config.camera['suggestedTexp']
-			information("This is a night exposure, suggested exposure time: %s seconds"%texp)
-			gain = 4.0
-			awbgains = "1,1"
-			cameraCommand.append("--shutter")
-			cameraCommand.append("%d"%(int(texp*1E6)))
-			print("additional parameters", self.config.camera['nightparameters'])
-			try: 
-				awbgains = self.config.camera['nightparameters']['awbgains']
-			except: 
-				print("config file has no awbgains parameters, using %s"%awbgains)
-			try:
-				gain = self.config.camera['nightparameters']['gain']
-			except:
-				print("config file does not have a night gain value, using %f"%gain)
-			cameraCommand.append("--gain")
-			cameraCommand.append("%f"%(gain))
-			cameraCommand.append("--awbgains")
-			cameraCommand.append("%s"%awbgains)
-			cameraCommand.append("--immediate")
-			cameraCommand.append("--autofocus-mode")
-			cameraCommand.append("manual")
-			cameraCommand.append("--lens-position")
-			cameraCommand.append("6.0")
-			self.logData['exposure'] = texp
-		else: 
-			self.mode = "day"
-			self.logData['exposure'] = -1
-			try: 
-				awbgains = self.config.camera['dayparameters']['awbgains']
-				cameraCommand.append("--awbgains")
-				cameraCommand.append("%s"%awbgains)	
-			except: 
-				awbgains = "none"
-		
-		cameraCommand.append("--nopreview")
+    def attachEphem(self, ephem):
+        self.ephemeris = ephem
 
-		cameraCommand.append("--width") 
-		cameraCommand.append(str(self.width)) 
-		cameraCommand.append("--height") 
-		cameraCommand.append(str(self.height)) 
-		
-		# Turn off the ACT(ivity) LED
-		switchLED(False, self.installPath)
+    def _build_camera_command(self, sun_moon, filename):
+        cam_cfg = self.config.camera
+        binary = resolve_camera_binary(cam_cfg)
+        cmd = [binary, "-o", filename]
 
-		commandLine = ""
-		for s in cameraCommand:
-			commandLine+= s + " "
-		information("calling: %s"%commandLine)
-		output = subprocess.Popen(cameraCommand, stdout=subprocess.PIPE).communicate()[0]
-		if self.mode == "night": print(output.decode("utf-8"), flush=True)
-		
-		self.logData['mostrecent'] = filename
-		information("Camera captured file: %s"%filename)
-		
-		# Turn on the ACT(ivity) LED
-		switchLED(True, self.installPath)
+        if sun_moon.get("night"):
+            self.mode = "night"
+            texp = self.processor.get_suggested_texp()
+            night_params = cam_cfg.get("nightparameters", {})
+            gain = float(night_params.get("gain", 4.0))
+            awbgains = str(night_params.get("awbgains", "1,1"))
+            lens_pos = str(night_params.get("lens_position", "6.0"))
 
-		self.status = "idle"
-		
+            cmd.extend(
+                [
+                    "--shutter",
+                    str(int(texp * 1_000_000)),
+                    "--gain",
+                    f"{gain:.2f}",
+                    "--awbgains",
+                    awbgains,
+                    "--immediate",
+                    "--autofocus-mode",
+                    "manual",
+                    "--lens-position",
+                    lens_pos,
+                ]
+            )
+            self.logData["exposure"] = texp
+            timeout_sec = max(60.0, texp + 60.0)
+        else:
+            self.mode = "day"
+            self.logData["exposure"] = -1
+            day_params = cam_cfg.get("dayparameters", {})
+            if "awbgains" in day_params:
+                cmd.extend(["--awbgains", str(day_params["awbgains"])])
+            timeout_sec = 60.0
 
+        cmd.append("--nopreview")
+        if self.width > 0 and self.height > 0:
+            cmd.extend(["--width", str(self.width), "--height", str(self.height)])
 
-	def takeImageLib(self, sunMoon, filename="default"):
-		self.picam2 = Picamera2()
-		self.camera_config = self.picam2.create_still_configuration(main={"size": ( self.width, self.height)}, lores={"size": (640, 480)}, display="lores")
-		self.picam2.configure(self.camera_config)
-		
-		now = datetime.datetime.now()
-		timeString = now.strftime("%Y%m%d_%H%M%S")
-		self.logData['timestamp'] = timeString
-		if filename=="default":
-			filename = os.path.join(self.outputpath, "%s_%s.jpg"%(self.hostname, timeString))
-		self.status = "exposing"
-		information("sunMoon: " + json.dumps(sunMoon))
-		#sunMoon['night'] = True
-		
-		self.picam2.still_configuration.enable_raw()
-		self.picam2.start("preview", show_preview=False)
-		if sunMoon['night']:
-			information("This is a night exposure.")
-			self.mode = "night"
-			self.config.load()
-			texp = self.config.camera['suggestedTexp']
-			print("suggested exposure time: %s seconds"%texp)
-			self.picam2.still_configuration.controls.ExposureTime = int( texp * 1E6 )
-			time.sleep(1)
-			self.logData['exposure'] = texp
-		else: 
-			self.mode = "day"
-			self.logData['exposure'] = -1
-		
-		self.picam2.switch_mode_and_capture_file("still", filename)
-		
-		self.logData['metadata'] = self.picam2.capture_metadata("still")
-		self.picam2.close()
-		information("Camera captured file: %s"%filename)
-		self.logData['mostrecent'] = filename
-		self.status = "idle"
-		
-	def writeMetadata(self):
-		import imagedata
-		baseName = os.path.splitext(self.savedFilename.split('/')[-1])[0] + ".json"
-		JSONFilename =  self.config.camera["JSONpath"] + "/" + baseName
-		imageData = imagedata.imagedata()
-		imageData.setFilename(JSONFilename)
-		imageData.setProperty("timestamp", self.logData['timestamp'])
-		imageData.setProperty("filename", self.logData['mostrecent'].split('/')[-1])
-		imageData.setProperty("ephemeris", self.logData['ephemeris'])
-		#imageData.setProperty("camera", self.logData['metadata'])
-		imageData.setProperty("exposure", self.logData['exposure'])
-		imageData.setProperty("mode", self.mode)
-		
-		print("writing metadata to: %s"%imageData._filename)
-		imageData.save()
-	
-	def runPostProcessor(self, filename):
-		information("starting image post processing...")			
-		processorCommand = [ os.path.join(self.installPath, "postprocess.py"), "-c" , self.configFile, "-f", filename ] 
-		commandLine =""
-		for s in processorCommand:
-			commandLine+= s + " "
-		information("calling: %s"%commandLine)
-		output = subprocess.Popen(processorCommand, stdout=subprocess.PIPE).communicate()[0]
-		print(output.decode("utf-8"), flush=True)
-		if "retake requested" in str(output):
-			print("the camera has been asked for another exposure")
-			time.sleep(1)
-			self.nextIteration.cancel()
-			self.nextIteration = threading.Timer(2, self.monitor)
-			self.nextIteration.start()
+        return cmd, timeout_sec
 
-	def monitor(self):
-		startTime = datetime.datetime.now()
-		sunMoon = self.ephemeris.getSunMoon()
-		self.logData['ephemeris'] = sunMoon
-		information(sunMoon)
-		self.takeImage(sunMoon)
-		self.writeMetadata()
-		endTime = datetime.datetime.now()
-		elapsedTime = float((endTime - startTime).total_seconds())
-		waitTime = float(self.monitorCadence - elapsedTime)
-		information("Time elapsed during camera operations %f seconds. Sleeping for %f seconds."%(elapsedTime, waitTime))
-		if waitTime>0: 
-			self.nextIteration = threading.Timer(waitTime, self.monitor)
-			self.nextIteration.start()
-		else: self.monitor()
-		self.runPostProcessor(self.logData['mostrecent'])
-		
-	
-		
-	def startMonitor(self):
-		self.monitorThread = threading.Thread(name='non-block', target=self.monitor)
-		self.monitorThread.start()
-			
-	def stopMonitor(self):
-		print("Stopping %s monitor."%(self.name), flush=True)
-		try: 
-			self.nextIteration.cancel()
-		except AttributeError:
-			print("exiting...")
-		self.exit = True
+    def takeImage(self, sun_moon, filename="default"):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        time_string = now.strftime("%Y%m%d_%H%M%S")
+        self.logData["timestamp"] = time_string
 
+        os.makedirs(self.outputpath, exist_ok=True)
+        if filename == "default":
+            filename = os.path.join(self.outputpath, f"{self.hostname}_{time_string}.jpg")
 
+        self.savedFilename = filename
+        self.status = "exposing"
+        cmd, timeout_sec = self._build_camera_command(sun_moon, filename)
 
-	############### END of the camera class #######################
-	
+        switch_act_led(False)
+        try:
+            logger.info("Capturing %s (%s mode): %s", os.path.basename(filename), self.mode, " ".join(cmd))
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                check=False,
+            )
+            if result.returncode != 0:
+                logger.error(
+                    "Camera capture failed (rc=%d): %s",
+                    result.returncode,
+                    (result.stderr or result.stdout).strip()[:500],
+                )
+                return False
+            if not os.path.isfile(filename) or os.path.getsize(filename) == 0:
+                logger.error("Camera capture exited 0 but output file is missing/empty: %s", filename)
+                return False
+            self.logData["mostrecent"] = filename
+            logger.info("Captured frame: %s", filename)
+            return True
+        except subprocess.TimeoutExpired:
+            logger.error("Camera capture timed out after %.1fs", timeout_sec)
+            return False
+        except OSError as exc:
+            logger.error("Camera capture OS error: %s", exc)
+            return False
+        finally:
+            switch_act_led(True)
+            self.status = "idle"
 
-def signal_handler(sig, frame):
-	print("Caught Ctrl-C")
-	print("Shutting down services...")
-	cameraInstance.stopMonitor()
-	sys.exit()
+    def writeMetadata(self):
+        json_dir = self.config.camera.get("JSONpath", self.outputpath)
+        os.makedirs(json_dir, exist_ok=True)
+        base_name = os.path.splitext(os.path.basename(self.savedFilename))[0] + ".json"
+        json_filename = os.path.join(json_dir, base_name)
 
-	
-def information(message, service=False):
-	global log
-	if service: log.info(message)
-	else: 
-		print(message, flush=True)
-	return
+        image_data = imagedata_mod.imagedata()
+        image_data.setFilename(json_filename)
+        image_data.setProperty("timestamp", self.logData["timestamp"])
+        image_data.setProperty("filename", os.path.basename(self.logData["mostrecent"]))
+        image_data.setProperty("ephemeris", self.logData.get("ephemeris", {}))
+        image_data.setProperty("exposure", self.logData["exposure"])
+        image_data.setProperty("mode", self.mode)
+        image_data.save()
+        return json_filename
 
-def error(message):
-	global log, service
-	if service: log.error(message)
-	else: 
-		print(message, flush=True)
-	return
+    def run_cycle(self):
+        for attempt in range(MAX_RETAKES_PER_CYCLE + 1):
+            if self._stop_event.is_set():
+                return
+            sun_moon = self.ephemeris.getSunMoon() if self.ephemeris else {"night": False}
+            self.logData["ephemeris"] = sun_moon
+
+            captured = self.takeImage(sun_moon)
+            if not captured:
+                return
+
+            self.writeMetadata()
+            result = self.processor.process(self.logData["mostrecent"])
+            if result.get("retake") and attempt < MAX_RETAKES_PER_CYCLE:
+                logger.info("Retake requested (%d/%d); retrying shortly", attempt + 1, MAX_RETAKES_PER_CYCLE)
+                if self._stop_event.wait(2.0):
+                    return
+                continue
+            return
+
+    def _run_loop(self):
+        while not self._stop_event.is_set():
+            started = time.monotonic()
+            try:
+                self.run_cycle()
+            except Exception as exc:
+                logger.exception("Camera cycle error: %s", exc)
+            elapsed = time.monotonic() - started
+            sleep_for = max(1.0, self.monitorCadence - elapsed)
+            logger.info("Camera cycle took %.1fs; sleeping %.1fs", elapsed, sleep_for)
+            self._stop_event.wait(sleep_for)
+
+    def startMonitor(self):
+        self._stop_event.clear()
+        self.monitorThread = threading.Thread(name="camera-monitor", target=self._run_loop, daemon=True)
+        self.monitorThread.start()
+
+    def stopMonitor(self):
+        logger.info("Stopping %s monitor.", self.name)
+        self._stop_event.set()
+        if self.monitorThread is not None and self.monitorThread.is_alive():
+            self.monitorThread.join(timeout=10)
 
 
 if __name__ == "__main__":
-	signal.signal(signal.SIGINT, signal_handler)
-	service = False
-	parser = argparse.ArgumentParser(description='The operating service of the skyWATCH camera.')
-	parser.add_argument('-c', '--config', type=str, help='Configuration file.' )
-	parser.add_argument('--debug', action="store_true", default=False, help='Add debug information to the output.' )
-	parser.add_argument('-s', '--service', action="store_true", default=False, help='Specify this option if running as a service.' )
-	args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    parser = argparse.ArgumentParser(description="Standalone skyWATCH camera driver.")
+    parser.add_argument("-c", "--config", type=str, required=True, help="Configuration file.")
+    parser.add_argument("--once", action="store_true", default=False, help="Capture and process a single frame.")
+    args = parser.parse_args()
 
-	debug = args.debug
+    cfg = config_mod.config(args.config)
+    cfg.load()
+    cfg.identity = socket.gethostname()
 
-	if args.service: service = True
-	if args.config is None:
-		print("Please specify a config file.")
-		sys.exit()
+    client = NetClient(token=load_api_token(cfg._json))
+    queue = OfflineQueue(default_queue_db_path(cfg._json))
+    cam = camera(cfg, cfg.installPath, args.config, net_client=client, offline_queue=queue)
+    if hasattr(cfg, "ephemeris"):
+        cam.attachEphem(ephemeris_mod.ephemeris(cfg.ephemeris))
 
-	config = config.config(args.config, debug = False)
-	config.load()
-	config.identity = socket.gethostname()
-	print("Hostname: ", config.identity)
+    def _handle_stop(sig, frame):
+        cam.stopMonitor()
+        client.close()
+        sys.exit(0)
 
-	print("Welcome to the camera driver....")
+    signal.signal(signal.SIGINT, _handle_stop)
+    signal.signal(signal.SIGTERM, _handle_stop)
 
-	cameraInstance = camera(config, config.installPath, args.config)
-	ephem = ephemeris.ephemeris(config.ephemeris)
-	cameraInstance.attachEphem(ephem)
-	cameraInstance.setHostname(config.identity)
-	
-
-	cameraInstance.monitor()
-	time.sleep(5)
-	cameraInstance.stopMonitor()
+    if args.once:
+        cam.run_cycle()
+        client.close()
+    else:
+        cam.startMonitor()
+        while True:
+            time.sleep(60)

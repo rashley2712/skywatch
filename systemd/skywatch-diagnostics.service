@@ -1,0 +1,12 @@
+[Unit]
+Description=skyWATCH Host Diagnostics Reporter
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=skywatch
+Group=skywatch
+WorkingDirectory=/home/skywatch/code/skywatch
+EnvironmentFile=-/etc/skywatch/env
+ExecStart=/home/skywatch/code/skenv/bin/python3 /home/skywatch/code/skywatch/sendDiagnostics.py -s -c /home/skywatch/code/skywatch/%H.cfg

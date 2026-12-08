@@ -1,0 +1,24 @@
+[Unit]
+Description=skyWATCH All-Sky Camera & Meteorology Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+User=skywatch
+Group=skywatch
+WorkingDirectory=/home/skywatch/code/skywatch
+EnvironmentFile=-/etc/skywatch/env
+RuntimeDirectory=skywatch
+StateDirectory=skywatch
+LogsDirectory=skywatch
+ExecStart=/home/skywatch/code/skywatch/startservice.bash %H
+Restart=on-failure
+RestartSec=10
+WatchdogSec=180
+TimeoutStopSec=25
+MemoryHigh=260M
+MemoryMax=320M
+
+[Install]
+WantedBy=multi-user.target

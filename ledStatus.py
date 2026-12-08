@@ -1,95 +1,105 @@
-#!/usr/bin/env python
-import board
-import requests
+#!/usr/bin/env python3
 import argparse
-import busio
 import json
-import time
-import datetime
-import adafruit_bme280
-import threading
-import RPi.GPIO as GPIO # Import Raspberry Pi GPIO library
-import subprocess
 import logging
+import signal
 import sys
-from systemd import journal
+import threading
 
-""" blink the LED according to the pattern"""
-def blinkLED():   
-	while True:
-		for status in pattern:
-			if status[0]==1:
-				GPIO.output(pinID, GPIO.HIGH) # Turn on
-			else: 
-				GPIO.output(pinID, GPIO.LOW) # Turn off
-			time.sleep(status[1]) # Sleep
-		
-patterns = { "heartbeat" : [ [1, 0.02], [0, 7] ],
-			 "error"     : [ [1, 0.01], [0, 0.09] ], 
-			 "off"       : [ [0, 5] ], 
-			 "on"		 : [ [1, 5] ]
-			 }
+from fans import OutputPin
+
+PATTERNS = {
+    "heartbeat": [(1, 0.02), (0, 7.0)],
+    "error": [(1, 0.05), (0, 0.15)],
+    "off": [(0, 5.0)],
+    "on": [(1, 5.0)],
+}
+
+
+def setup_logger(as_service: bool) -> logging.Logger:
+    log = logging.getLogger("skywatch.led")
+    log.setLevel(logging.INFO)
+    log.handlers.clear()
+    if as_service:
+        try:
+            from systemd import journal  # type: ignore
+
+            log.addHandler(journal.JournaldLogHandler())
+            return log
+        except ImportError:
+            pass
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+    log.addHandler(handler)
+    return log
+
+
+def read_pattern_name(led_file: str, default: str = "heartbeat") -> str:
+    try:
+        with open(led_file, "rt", encoding="utf-8") as fh:
+            name = fh.readline().strip()
+        if name in PATTERNS:
+            return name
+    except OSError:
+        pass
+    return default
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Controls the LED status light.")
+    parser.add_argument("-t", "--cadence", type=float, default=5.0, help="Poll cadence in seconds.")
+    parser.add_argument("-s", "--service", action="store_true", default=False, help="Run as systemd service.")
+    parser.add_argument("-c", "--config", type=str, required=True, help="Config file.")
+    args = parser.parse_args()
+
+    log = setup_logger(args.service)
+    with open(args.config, "rt", encoding="utf-8") as fh:
+        cfg = json.load(fh)
+
+    led_file = cfg.get("ledFile", "/var/log/skywatch/status.led")
+    pin_id = int(cfg["ledPIN"])
+    pin = OutputPin(pin_id, initial_high=False)
+
+    stop_event = threading.Event()
+    pattern_lock = threading.Lock()
+    current_name = read_pattern_name(led_file, default="heartbeat")
+    current_pattern = PATTERNS[current_name]
+    log.info("Starting LED status service on GPIO%d (initial=%s)", pin_id, current_name)
+
+    def _blink_loop():
+        while not stop_event.is_set():
+            with pattern_lock:
+                steps = list(current_pattern)
+            for state, duration in steps:
+                if stop_event.is_set():
+                    break
+                pin.write(state == 1)
+                if stop_event.wait(duration):
+                    break
+
+    def _handle_stop(sig, frame):
+        log.info("Stopping LED status service (signal %s)", sig)
+        stop_event.set()
+
+    signal.signal(signal.SIGINT, _handle_stop)
+    signal.signal(signal.SIGTERM, _handle_stop)
+
+    blinker = threading.Thread(name="led-blinker", target=_blink_loop, daemon=True)
+    blinker.start()
+
+    try:
+        while not stop_event.wait(args.cadence):
+            next_name = read_pattern_name(led_file, default=current_name)
+            if next_name != current_name:
+                with pattern_lock:
+                    current_name = next_name
+                    current_pattern = PATTERNS[next_name]
+                log.info("Changed LED pattern to '%s'", next_name)
+    finally:
+        stop_event.set()
+        blinker.join(timeout=3)
+        pin.close()
+
 
 if __name__ == "__main__":
-	parser = argparse.ArgumentParser(description='Controls the LED status light.')
-	parser.add_argument('-t', '--cadence', type=int, default=5, help='Cadence in seconds.' )
-	parser.add_argument('-s', '--service', action="store_true", default=False, help='Specify this option if running as a service.' )
-	parser.add_argument('-c', '--config', type=str, default='/home/pi/code/meteopi/meteopi.cfg', help='Config file.' )
-	args = parser.parse_args()
-
-	configFile = open(args.config, 'rt')
-	config = json.loads(configFile.read())
-	ledFile = config['ledFile']
-	
-	GPIO.setwarnings(True) # Ignore warning for now
-	GPIO.setmode(GPIO.BCM) # Use BCM pin numbering
-	pinID = config['ledPIN']
-	print("Using PIN %d"%pinID)
-	cadence = args.cadence
-	GPIO.setup(pinID, GPIO.OUT, initial=GPIO.LOW) #
-	
-	if args.service:
-		log = logging.getLogger('LEDstatus.service')
-		log.addHandler(journal.JournaldLogHandler())
-		log.setLevel(logging.INFO)
-		logLine = "Starting the LED status service with a cadence of %d seconds"%cadence
-		log.info(logLine)
-
-	try:
-		statusFile = open(ledFile, "rt")
-		line = statusFile.readline().strip()
-		statusFile.close()
-	except OSError as e:
-		print("No",  ledFile, "file found.")
-		sys.exit()
-	
-	try:
-		pattern = patterns[line]
-		t = threading.Thread(name='non-block', target=blinkLED)
-		t.start()
-		if args.service: log.info("Set LED to %s."%line)
-		currentPattern = pattern
-	except:
-		print("Status %s unrecognised"%line)
-		sys.exit()
-	
-	while True:
-		time.sleep(cadence)
-		try:
-			statusFile = open(ledFile, "rt")
-			line = statusFile.readline().strip()
-			statusFile.close()
-		except OSError as e:
-			print("No",  ledFile, "file found.")
-			
-		try:
-			pattern = patterns[line]
-			if pattern==currentPattern: continue
-			else:
-				if args.service: log.info("Changed LED to %s."%line)
-				currentPattern = pattern
-		except:
-			print("Status %s unrecognised"%line)
-		
-	
-		
+    main()

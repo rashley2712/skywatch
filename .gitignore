@@ -127,3 +127,15 @@ dmypy.json
 
 # Pyre type checker
 .pyre/
+
+# Calibration / flat-field working artifacts & runtime DBs
+*.fits
+*.npy
+flat*.png
+sample_deflat.png
+flats.list
+local.cfg
+*.db
+*.db-wal
+*.db-shm
+.agents/

@@ -1,0 +1,16 @@
+[Unit]
+Description=skyWATCH Status LED Service
+After=skywatch.service
+
+[Service]
+Type=simple
+User=skywatch
+Group=skywatch
+WorkingDirectory=/home/skywatch/code/skywatch
+ExecStart=/home/skywatch/code/skywatch/startled.bash %H
+Restart=on-failure
+RestartSec=10
+MemoryMax=48M
+
+[Install]
+WantedBy=multi-user.target

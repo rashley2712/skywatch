@@ -1,0 +1,323 @@
+import datetime
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import MagicMock, patch
+
+import numpy as np
+import PIL.Image
+
+CLIENT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if CLIENT_DIR not in sys.path:
+    sys.path.insert(0, CLIENT_DIR)
+
+import camera
+import config as config_mod
+import ephemeris
+import fans
+import fileCleanup
+import imagedata
+import loggers
+import meteosensors
+import netclient
+import postprocess
+import sendDiagnostics
+import service
+
+
+class FakePin:
+    def __init__(self):
+        self.writes = []
+        self.closed = False
+
+    def write(self, high):
+        self.writes.append(bool(high))
+
+    def close(self):
+        self.closed = True
+
+
+class FakeSession:
+    def __init__(self, responses):
+        self.headers = {}
+        self.calls = []
+        self._responses = list(responses)
+        self.closed = False
+
+    def post(self, url, **kwargs):
+        self.calls.append((url, kwargs, dict(self.headers)))
+        if not self._responses:
+            raise RuntimeError("No mock response queued")
+        item = self._responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    def close(self):
+        self.closed = True
+
+
+def make_mock_response(status_code=200, json_body=None, text_body=""):
+    resp = MagicMock()
+    resp.status_code = status_code
+    resp.text = text_body if text_body else (json.dumps(json_body) if json_body is not None else "")
+    if json_body is not None:
+        resp.json.return_value = json_body
+    else:
+        resp.json.side_effect = ValueError("No JSON")
+    return resp
+
+
+class TestSkywatchClient(unittest.TestCase):
+    def test_all_cfg_files_are_valid_json(self):
+        for fname in os.listdir(CLIENT_DIR):
+            if fname.endswith(".cfg"):
+                with open(os.path.join(CLIENT_DIR, fname), "rt", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                self.assertIsInstance(data, dict, f"{fname} must decode to dict")
+
+    def test_ephemeris_uses_exact_degrees_and_utc(self):
+        cfg = {
+            "location": "madrid",
+            "locationFile": os.path.join(CLIENT_DIR, "locations.json"),
+        }
+        ephem_calc = ephemeris.ephemeris(cfg)
+        noon_utc = datetime.datetime(2026, 6, 21, 12, 15, 0, tzinfo=datetime.timezone.utc)
+        res = ephem_calc.getSunMoon(now=noon_utc)
+        self.assertFalse(res["night"])
+        self.assertGreater(res["sunElevation"], 70.0)
+
+        with self.assertRaises(ValueError):
+            ephemeris.ephemeris({"location": "does_not_exist", "locationFile": cfg["locationFile"]})
+
+    def test_mlx90614_word_decoding_pec_and_error_bit(self):
+        # 25.0 C -> (25.0 + 273.15) / 0.02 = 14907.5 -> 14908 = 0x3A3C
+        raw = 0x3A3C
+        low = raw & 0xFF
+        high = (raw >> 8) & 0xFF
+        pec = meteosensors.compute_crc8_pec([0x5A << 1, 0x07, (0x5A << 1) | 1, low, high])
+
+        temp = meteosensors.decode_mlx90614_word(low, high, pec, address=0x5A, register=0x07)
+        self.assertAlmostEqual(temp, 25.0, places=1)
+
+        # Bad PEC rejected
+        with self.assertRaises(ValueError):
+            meteosensors.decode_mlx90614_word(low, high, pec ^ 0xFF, address=0x5A, register=0x07)
+
+        # Error flag bit 15 rejected
+        with self.assertRaises(ValueError):
+            meteosensors.decode_mlx90614_word(low, high | 0x80, None, address=0x5A, register=0x07)
+
+    def test_fan_hysteresis_and_sentinel_guard(self):
+        pin = FakePin()
+        f = fans.fan({"name": "case", "GPIO": 20, "tempstart": 70, "tempstop": 65}, pin_driver=pin)
+        f.checkFan(-999)  # invalid sensor reading must NOT trigger GPIO write
+        self.assertEqual(pin.writes, [])
+        self.assertIsNone(f.fanOn)
+
+        f.checkFan(72.0)
+        self.assertEqual(pin.writes, [True])
+        self.assertTrue(f.fanOn)
+
+        f.checkFan(67.0)  # inside hysteresis band -> stays on
+        self.assertEqual(pin.writes, [True])
+
+        f.checkFan(64.0)
+        self.assertEqual(pin.writes, [True, False])
+        self.assertFalse(f.fanOn)
+
+        f.flip()
+        self.assertEqual(pin.writes, [True, False, True])
+        f.cleanup()
+        self.assertTrue(pin.closed)
+
+    def test_offline_queue_migration_batching_and_netclient_auth(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "queue.db")
+            legacy_path = os.path.join(tmpdir, "queue.log")
+            with open(legacy_path, "wt", encoding="utf-8") as fh:
+                fh.write(json.dumps({"timestamp": "2026-12-08 10:00:00", "hostname": "rehash", "json": {"cpu": {"temperature": 45}}}) + "\n")
+                fh.write("{corrupted json line from power loss\n")
+                fh.write(json.dumps({"timestamp": "2026-12-08 10:03:00", "hostname": "rehash", "json": {"cpu": {"temperature": 46}}}) + "\n")
+
+            queue = netclient.OfflineQueue(db_path)
+            migrated = queue.migrate_legacy_ndjson(legacy_path)
+            self.assertEqual(migrated, 2)
+            self.assertFalse(os.path.exists(legacy_path))
+            self.assertEqual(queue.meteo_count(), 2)
+
+            fake_sess = FakeSession([make_mock_response(200, {"status": "OK"})])
+            client = netclient.NetClient(token="my-secret-token", session=fake_sess)
+            self.assertEqual(fake_sess.headers.get("Authorization"), "Bearer my-secret-token")
+
+            batch = queue.peek_meteo_batch(limit=50)
+            ok = client.post_json("https://rashley.es/postmeteo", [p for _, p in batch])
+            self.assertTrue(ok)
+            # Verify explicit timeout tuple was passed
+            _, kwargs, _ = fake_sess.calls[0]
+            self.assertIsInstance(kwargs["timeout"], tuple)
+            queue.delete_meteo_ids([i for i, _ in batch])
+            self.assertEqual(queue.meteo_count(), 0)
+
+    def test_in_process_postprocessor_and_exposure_bounds(self):
+        # Test lower/upper bounds on night exposure
+        low_exp, low_retake = postprocess.compute_night_exposure(0.001, 250)
+        self.assertEqual(low_exp, postprocess.MIN_EXPOSURE_SECONDS)
+        self.assertFalse(low_retake)
+
+        high_exp, high_retake = postprocess.compute_night_exposure(80.0, 20)
+        self.assertEqual(high_exp, postprocess.MAX_EXPOSURE_SECONDS)
+        self.assertFalse(high_retake)
+
+        # Full in-process image processing on synthetic JPEG (verifying .cfg is NOT rewritten!)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            raw_dir = os.path.join(tmpdir, "raw")
+            json_dir = os.path.join(tmpdir, "json")
+            web_dir = os.path.join(tmpdir, "web")
+            os.makedirs(raw_dir)
+            os.makedirs(json_dir)
+            os.makedirs(web_dir)
+
+            cfg_path = os.path.join(tmpdir, "rehash.cfg")
+            state_path = os.path.join(tmpdir, "exposure_state.json")
+            cfg_dict = {
+                "installPath": CLIENT_DIR,
+                "camera": {
+                    "name": "camera",
+                    "cadence": 360,
+                    "outputpath": raw_dir,
+                    "JSONpath": json_dir,
+                    "width": 160,
+                    "height": 120,
+                    "suggestedTexp": 1.0,
+                    "local": "false",
+                },
+                "processor": {
+                    "cameraUploadURL": "https://rashley.es/pictureupload",
+                    "webPath": web_dir,
+                    "web": {"rotate": 180, "resize": 0.5},
+                },
+            }
+            with open(cfg_path, "wt", encoding="utf-8") as fh:
+                json.dump(cfg_dict, fh)
+            cfg_mtime_before = os.path.getmtime(cfg_path)
+
+            raw_img = os.path.join(raw_dir, "rehash_20261208_220000.jpg")
+            arr = np.full((120, 160, 3), 110, dtype=np.uint8)  # mid-grey (no retake)
+            PIL.Image.fromarray(arr, mode="RGB").save(raw_img, format="JPEG")
+
+            img_meta = imagedata.imagedata()
+            img_meta.setFilename(os.path.join(json_dir, "rehash_20261208_220000.json"))
+            img_meta.setProperty("timestamp", "20261208_220000")
+            img_meta.setProperty("filename", "rehash_20261208_220000.jpg")
+            img_meta.setProperty("ephemeris", {"sunElevation": -25.0, "moonElevation": 10.0, "moonIllumination": 40.0})
+            img_meta.setProperty("exposure", 1.0)
+            img_meta.setProperty("mode", "night")
+            img_meta.save()
+
+            cfg_obj = config_mod.config(cfg_path)
+            cfg_obj.load()
+
+            fake_sess = FakeSession([
+                make_mock_response(200, {"status": "OK"}),  # /pictureupload
+                make_mock_response(200, {"status": "OK"}),  # /imagedata
+            ])
+            client = netclient.NetClient(token="tok-123", session=fake_sess)
+            queue = netclient.OfflineQueue(os.path.join(tmpdir, "queue.db"))
+
+            proc = postprocess.ImageProcessor(cfg_obj, net_client=client, offline_queue=queue, state_path=state_path, hostname="rehash")
+            result = proc.process(raw_img, test_mode=False)
+
+            self.assertFalse(result["retake"])
+            self.assertTrue(result["uploaded"])
+            self.assertTrue(os.path.isfile(result["webFilename"]))
+            self.assertTrue(os.path.isfile(state_path))
+            # Confirm .cfg file on SD card was NOT rewritten
+            self.assertEqual(os.path.getmtime(cfg_path), cfg_mtime_before)
+            # Confirm RGB histogram has full 256 bins per channel
+            with PIL.Image.open(raw_img) as opened:
+                r, g, b = postprocess.get_histo_rgb(opened)
+                self.assertEqual((len(r), len(g), len(b)), (256, 256, 256))
+
+    def test_file_cleanup_skips_directories_and_deletes_old_files(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sub = os.path.join(tmpdir, "subdir")
+            os.makedirs(sub)
+            old_file = os.path.join(tmpdir, "old.jpg")
+            new_file = os.path.join(tmpdir, "new.jpg")
+            for p in (old_file, new_file):
+                with open(p, "wb") as fh:
+                    fh.write(b"data")
+            ten_days_ago = time.time() - 10 * 86400
+            os.utime(old_file, (ten_days_ago, ten_days_ago))
+
+            deleted = fileCleanup.cleanup_directory(tmpdir, max_age_days=5.0)
+            self.assertEqual(deleted, 1)
+            self.assertFalse(os.path.exists(old_file))
+            self.assertTrue(os.path.exists(new_file))
+            self.assertTrue(os.path.isdir(sub))
+
+    def test_camera_capture_failure_does_not_invoke_postprocessor(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "test.cfg")
+            cfg_dict = {
+                "installPath": CLIENT_DIR,
+                "camera": {
+                    "name": "camera",
+                    "cadence": 60,
+                    "outputpath": tmpdir,
+                    "JSONpath": tmpdir,
+                    "width": 640,
+                    "height": 480,
+                    "suggestedTexp": 1.0,
+                },
+                "processor": {"cameraUploadURL": "https://rashley.es/pictureupload", "webPath": tmpdir},
+            }
+            with open(cfg_path, "wt", encoding="utf-8") as fh:
+                json.dump(cfg_dict, fh)
+            cfg_obj = config_mod.config(cfg_path)
+            cfg_obj.load()
+
+            mock_proc = MagicMock()
+            mock_proc.get_suggested_texp.return_value = 1.0
+            cam = camera.camera(cfg_obj, CLIENT_DIR, cfg_path, processor=mock_proc)
+
+            failed_proc = MagicMock(returncode=1, stderr="No cameras available!", stdout="")
+            with patch("camera.subprocess.run", return_value=failed_proc):
+                cam.run_cycle()
+            mock_proc.process.assert_not_called()
+
+    def test_service_clean_shutdown_stops_all_workers(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "svc.cfg")
+            log_file = os.path.join(tmpdir, "meteo.log")
+            led_file = os.path.join(tmpdir, "status.led")
+            cfg_dict = {
+                "installPath": CLIENT_DIR,
+                "queueDbPath": os.path.join(tmpdir, "queue.db"),
+                "fans": [],
+                "sensors": [{"type": "CPU", "name": "cpu", "cadence": 60}],
+                "meteoLogger": {"cadence": 60, "logFile": log_file},
+                "ledFile": led_file,
+            }
+            with open(cfg_path, "wt", encoding="utf-8") as fh:
+                json.dump(cfg_dict, fh)
+            cfg_obj = config_mod.config(cfg_path)
+            cfg_obj.load()
+
+            log = service.configure_logging(as_service=False, debug=False)
+            svc = service.SkywatchService(cfg_obj, cfg_path, log)
+            svc.setup()
+            svc.start()
+            self.assertTrue(svc.check_health())
+            self.assertTrue(os.path.isfile(led_file))
+            svc.stop()
+            with open(led_file, "rt", encoding="utf-8") as fh:
+                self.assertEqual(fh.read().strip(), "off")
+
+
+if __name__ == "__main__":
+    unittest.main()

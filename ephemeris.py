@@ -1,47 +1,46 @@
-	
-import ephem, json, datetime
+import datetime
+import json
+import math
+import ephem
+
 
 class ephemeris:
-	def __init__(self, config):
-		location = config['location']
-		locationFile = open(config['locationFile'], "rt")
-		locationDef = json.load(locationFile)
-		#print("locations:", locationDef)
-		for l in locationDef['locations']:
-			if l['name'] == location: self.locationInfo = l
+    def __init__(self, cfg):
+        location_name = cfg["location"]
+        with open(cfg["locationFile"], "rt", encoding="utf-8") as location_file:
+            location_def = json.load(location_file)
 
-	
-	def getSunMoon(self): 
-		night = False
-		meteoLocation = ephem.Observer()
-		print("location info:", self.locationInfo)
-		meteoLocation.lon = str(self.locationInfo['longitude'])
-		meteoLocation.lat = str(self.locationInfo['latitude'])
-		meteoLocation.elevation = self.locationInfo['elevation']
-		d = datetime.datetime.utcnow()
-		localTime = ephem.localtime(ephem.Date(d))
-		#print("local time: " + str(localTime))
-		#print("universal time: " + str(d))
-		meteoLocation.date = ephem.Date(d)
-		sun = ephem.Sun(meteoLocation)
-		moon = ephem.Moon(meteoLocation)
-		# information("Sun azimuth: %s altitude: %s"%(sun.az, sun.alt))
-		altitude = round(sun.alt*180/3.14125, 2)
-		#print("Sun elevation is: %.2f"%altitude)
-		currentDate = ephem.Date(d)
-		timeToNewMoon = ephem.next_new_moon(currentDate) - currentDate
-		timeSinceLastNewMoon = currentDate - ephem.previous_new_moon(currentDate)
-		period = timeToNewMoon + timeSinceLastNewMoon
-		phase = timeSinceLastNewMoon / period
-		#print("Moon elevation is: %.2f and illumination is: %.2f"%(moon.alt*180/3.14125, moon.phase))
-		if altitude<0: 
-			night = True
-			
-		results = {
-			"night" : night,
-			"sunElevation" : round(altitude, 2),
-			"moonIllumination": round(moon.phase, 2), 
-			"moonElevation": round((moon.alt*180/3.14125), 2)
-		}
-		return results
+        self.locationInfo = None
+        for loc in location_def.get("locations", []):
+            if loc.get("name") == location_name:
+                self.locationInfo = loc
+                break
 
+        if self.locationInfo is None:
+            raise ValueError(f"Location '{location_name}' not found in {cfg['locationFile']}")
+
+    def getSunMoon(self, now=None):
+        obs = ephem.Observer()
+        obs.lon = str(self.locationInfo["longitude"])
+        obs.lat = str(self.locationInfo["latitude"])
+        obs.elevation = self.locationInfo["elevation"]
+
+        dt = now if now is not None else datetime.datetime.now(datetime.timezone.utc)
+        if dt.tzinfo is not None:
+            dt_naive_utc = dt.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+        else:
+            dt_naive_utc = dt
+
+        obs.date = ephem.Date(dt_naive_utc)
+        sun = ephem.Sun(obs)
+        moon = ephem.Moon(obs)
+
+        sun_alt = round(math.degrees(float(sun.alt)), 2)
+        moon_alt = round(math.degrees(float(moon.alt)), 2)
+
+        return {
+            "night": sun_alt < 0,
+            "sunElevation": sun_alt,
+            "moonIllumination": round(float(moon.phase), 2),
+            "moonElevation": moon_alt,
+        }

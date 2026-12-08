@@ -1,0 +1,9 @@
+[Unit]
+Description=skyWATCH Camera File Cleanup
+
+[Service]
+Type=oneshot
+User=skywatch
+Group=skywatch
+WorkingDirectory=/home/skywatch/code/skywatch
+ExecStart=/home/skywatch/code/skenv/bin/python3 /home/skywatch/code/skywatch/fileCleanup.py -c /home/skywatch/code/skywatch/%H.cfg -d 5 --min-free-gb 2

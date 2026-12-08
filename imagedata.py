@@ -1,46 +1,43 @@
-
 import json
+from config import atomic_write_json
 
-class imagedata():
-	def __init__(self, debug=False):
-		self._filename = "test.json"
-		self._imagePath = ""
-		self._debug = debug
-		self._json = {}
 
-	def setFilename(self, filename):
-		self._filename = filename
-		
-	def load(self):
-		input = open(self._filename, 'rt')
-		self._json = json.loads(input.read())
-		input.close()
-		self.setProperties()
+class imagedata:
+    def __init__(self, debug=False):
+        self._filename = "test.json"
+        self._imagePath = ""
+        self._debug = debug
+        self._json = {}
 
-	def save(self):
-		output = open(self._filename, "wt")
-		json.dump(self._json, output, indent=4)
-		output.write("\n")
-		output.close()
+    def setFilename(self, filename):
+        self._filename = filename
 
-	def setProperty(self, key, value):
-		self._json[key] = value
-		setattr(self, key, value)
+    def load(self):
+        with open(self._filename, "rt", encoding="utf-8") as fh:
+            self._json = json.load(fh)
+        self.setProperties()
 
-	def show(self):
-		self.debugOut("<imagedata>")
-		for key in self._json.keys():
-			self.debugOut("\t" + str(key) + ": " + str(self._json[key]))
-		self.debugOut("</imagedata>")
-		
+    def save(self):
+        atomic_write_json(self._filename, self._json)
 
-	def getJSON(self):
-		return self._json
+    def setProperty(self, key, value):
+        self._json[key] = value
+        setattr(self, key, value)
 
-	def setProperties(self):
-		for key in self._json.keys():
-			self.debugOut(str(key) + ":" + str(self._json[key]))
-			setattr(self, key, self._json[key])
+    def show(self):
+        self.debugOut("<imagedata>")
+        for key, val in self._json.items():
+            self.debugOut(f"\t{key}: {val}")
+        self.debugOut("</imagedata>")
 
-	def debugOut(self, message):
-	    if self._debug: print("class imagedata: %s"%message, flush=True)
+    def getJSON(self):
+        return self._json
+
+    def setProperties(self):
+        for key, val in self._json.items():
+            self.debugOut(f"{key}:{val}")
+            setattr(self, key, val)
+
+    def debugOut(self, message):
+        if self._debug:
+            print(f"class imagedata: {message}", flush=True)

@@ -1,0 +1,22 @@
+# Core skyWATCH Raspberry Pi client dependencies (Python 3.9 - 3.13 compatible)
+requests>=2.31,<3
+numpy>=1.24,<3
+Pillow>=10.0,<13
+ephem>=4.1,<5
+smbus2>=0.4.3,<1
+
+# I2C environmental sensors
+adafruit-blinka>=8.30
+adafruit-circuitpython-bme280>=2.6
+adafruit-circuitpython-bme680>=3.7
+adafruit-circuitpython-bmp280>=3.2
+
+# GPIO: install ONE of the following matching your Raspberry Pi OS:
+#   Debian 13 (Trixie) / Bookworm (kernel 6.6+): gpiozero + rpi-lgpio (or system python3-lgpio)
+#   Debian 11 (Bullseye): RPi.GPIO
+# gpiozero>=2.0
+# lgpio>=0.2.2
+# RPi.GPIO>=0.7.1
+
+# Optional: systemd native journald handler (or install apt package python3-systemd)
+# systemd-python>=235
