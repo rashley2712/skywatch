@@ -66,6 +66,7 @@ class BaseSensor:
         self.name = name
         self.monitorCadence = float(cadence)
         self.attachedFans = []
+        self.attachedHumidityFans = []
         self.fan = False
         self.active = False
         self._data_lock = threading.Lock()
@@ -77,6 +78,10 @@ class BaseSensor:
         self.attachedFans.append(fan_obj)
         self.fan = True
         logger.info("Attached fan '%s' to sensor '%s'", getattr(fan_obj, "name", "fan"), self.name)
+
+    def attachHumidityFan(self, fan_obj):
+        self.attachedHumidityFans.append(fan_obj)
+        logger.info("Attached fan '%s' (humidity) to sensor '%s'", getattr(fan_obj, "name", "fan"), self.name)
 
     def get_snapshot(self):
         with self._data_lock:
@@ -93,6 +98,14 @@ class BaseSensor:
                     f.checkFan(temp)
                 except Exception as exc:
                     logger.error("Fan '%s' check error: %s", getattr(f, "name", "fan"), exc)
+
+    def _notify_humidity_fans(self, humidity):
+        if self.attachedHumidityFans and humidity is not None:
+            for f in self.attachedHumidityFans:
+                try:
+                    f.checkHumidity(humidity)
+                except Exception as exc:
+                    logger.error("Fan '%s' humidity check error: %s", getattr(f, "name", "fan"), exc)
 
     def poll_once(self):
         raise NotImplementedError
@@ -116,7 +129,7 @@ class BaseSensor:
         self._stop_event.set()
         if self.monitorThread is not None and self.monitorThread.is_alive():
             self.monitorThread.join(timeout=5)
-        for f in self.attachedFans:
+        for f in self.attachedFans + self.attachedHumidityFans:
             if hasattr(f, "cleanup"):
                 f.cleanup()
         logger.info("Sensor '%s' monitor stopped.", self.name)
@@ -163,6 +176,7 @@ class sensor_bme280(BaseSensor):
             self._update_log_data({"temperature": temp, "humidity": hum, "pressure": pres})
             logger.info("%s: %.1fC %.1f%% %.1fhPa", self.name, temp, hum, pres)
             self._notify_fans(temp)
+            self._notify_humidity_fans(hum)
         except Exception as exc:
             logger.warning("BME280 '%s' read error: %s", self.name, exc)
             self.active = False
@@ -209,6 +223,7 @@ class sensor_bme680(BaseSensor):
             self._update_log_data({"temperature": temp, "humidity": hum, "pressure": pres})
             logger.info("%s: %.1fC %.1f%% %.1fhPa", self.name, temp, hum, pres)
             self._notify_fans(temp)
+            self._notify_humidity_fans(hum)
         except Exception as exc:
             logger.warning("BME680 '%s' read error: %s", self.name, exc)
             self.active = False

@@ -134,6 +134,76 @@ class TestSkywatchClient(unittest.TestCase):
         f.cleanup()
         self.assertTrue(pin.closed)
 
+    def test_fan_sustained_humidity_trigger_hysteresis_and_dual_demand(self):
+        pin = FakePin()
+        f = fans.fan(
+            {
+                "name": "case",
+                "GPIO": 20,
+                "tempstart": 70,
+                "tempstop": 65,
+                "humiditystart": 98,
+                "humiditystop": 95,
+                "humidityduration": 300,
+            },
+            pin_driver=pin,
+        )
+
+        # Invalid/sentinel humidity readings must be ignored
+        f.checkHumidity(-999, now=0)
+        f.checkHumidity(150.0, now=10)
+        self.assertEqual(pin.writes, [])
+        self.assertIsNone(f.fanOn)
+
+        # Normal cool CPU temperature turns fan off initially
+        f.checkFan(45.0)
+        self.assertEqual(pin.writes, [False])
+        self.assertFalse(f.fanOn)
+
+        # Brief spike > 98% for 4 minutes then dip to 97.5% resets sustain timer (fan stays off)
+        f.checkHumidity(98.5, now=100)
+        f.checkHumidity(99.0, now=340)  # 240s elapsed (< 300s)
+        self.assertFalse(f.fanOn)
+        f.checkHumidity(97.5, now=380)  # dip resets timer
+        self.assertFalse(f.fanOn)
+
+        # Sustained > 98% for >= 300s turns fan ON
+        f.checkHumidity(98.5, now=400)
+        f.checkHumidity(99.2, now=699)  # 299s -> not yet
+        self.assertFalse(f.fanOn)
+        f.checkHumidity(99.1, now=700)  # 300s -> trigger!
+        self.assertTrue(f.fanOn)
+        self.assertEqual(pin.writes, [False, True])
+
+        # Cool CPU poll must NOT override active humidity demand
+        f.checkFan(42.0)
+        self.assertTrue(f.fanOn)
+        self.assertEqual(pin.writes, [False, True])
+
+        # Humidity in hysteresis band [95, 98] keeps fan ON
+        f.checkHumidity(96.0, now=760)
+        self.assertTrue(f.fanOn)
+
+        # Humidity < 95% turns fan OFF when CPU is cool
+        f.checkHumidity(94.5, now=820)
+        self.assertFalse(f.fanOn)
+        self.assertEqual(pin.writes, [False, True, False])
+
+        # Dual demand: both temp and humidity active -> clearing humidity keeps fan ON until temp drops
+        f.checkFan(72.0)
+        self.assertTrue(f.fanOn)
+        f.checkHumidity(99.0, now=1000)
+        f.checkHumidity(99.0, now=1310)
+        f.checkHumidity(90.0, now=1370)  # humidity clears, temp still hot
+        self.assertTrue(f.fanOn)
+        f.checkFan(64.0)  # temp clears -> now fan turns OFF
+        self.assertFalse(f.fanOn)
+
+        # Cleanup is idempotent (safe when attached to both temp and humidity sensors)
+        f.cleanup()
+        f.cleanup()
+        self.assertTrue(pin.closed)
+
     def test_offline_queue_migration_batching_and_netclient_auth(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = os.path.join(tmpdir, "queue.db")

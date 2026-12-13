@@ -114,9 +114,13 @@ class SkywatchService:
         for fan_cfg in getattr(self.config, "fans", []):
             try:
                 fan_obj = fans_mod.fan(fan_cfg)
+                temp_sensor_name = fan_cfg.get("sensor")
+                hum_sensor_name = fan_cfg.get("humiditySensor")
                 for sensor in self.meteo_sensors:
-                    if sensor.name == fan_cfg["sensor"]:
+                    if temp_sensor_name and sensor.name == temp_sensor_name:
                         sensor.attachFan(fan_obj)
+                    if hum_sensor_name and sensor.name == hum_sensor_name:
+                        sensor.attachHumidityFan(fan_obj)
             except Exception as exc:
                 self.log.error("Failed to attach fan '%s': %s", fan_cfg.get("name"), exc)
 
