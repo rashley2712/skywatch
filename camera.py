@@ -21,7 +21,7 @@ from postprocess import ImageProcessor
 logger = logging.getLogger("skywatch.camera")
 
 ACT_LED_PATH = "/sys/class/leds/ACT/brightness"
-MAX_RETAKES_PER_CYCLE = 2
+MAX_RETAKES_PER_CYCLE = 4
 
 
 def switch_act_led(state):
@@ -64,6 +64,7 @@ class camera:
         self.configFile = configFile
         self.hostname = getattr(cfg, "identity", socket.gethostname())
         self.config = cfg
+        self.max_retakes = max(0, int(cam_cfg.get("maxRetakes", MAX_RETAKES_PER_CYCLE)))
         self.savedFilename = ""
         self.mode = "day"
         self.ephemeris = None
@@ -196,7 +197,7 @@ class camera:
         return json_filename
 
     def run_cycle(self):
-        for attempt in range(MAX_RETAKES_PER_CYCLE + 1):
+        for attempt in range(self.max_retakes + 1):
             if self._stop_event.is_set():
                 return
             sun_moon = self.ephemeris.getSunMoon() if self.ephemeris else {"night": False}
@@ -208,8 +209,8 @@ class camera:
 
             self.writeMetadata()
             result = self.processor.process(self.logData["mostrecent"])
-            if result.get("retake") and attempt < MAX_RETAKES_PER_CYCLE:
-                logger.info("Retake requested (%d/%d); retrying shortly", attempt + 1, MAX_RETAKES_PER_CYCLE)
+            if result.get("retake") and attempt < self.max_retakes:
+                logger.info("Retake requested (%d/%d); retrying shortly", attempt + 1, self.max_retakes)
                 if self._stop_event.wait(2.0):
                     return
                 continue

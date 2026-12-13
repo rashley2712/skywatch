@@ -139,3 +139,4 @@ local.cfg
 *.db-wal
 *.db-shm
 .agents/
+lab_data/

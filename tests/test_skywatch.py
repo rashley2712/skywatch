@@ -154,7 +154,7 @@ class TestSkywatchClient(unittest.TestCase):
             self.assertEqual(fake_sess.headers.get("Authorization"), "Bearer my-secret-token")
 
             batch = queue.peek_meteo_batch(limit=50)
-            ok = client.post_json("https://rashley.es/postmeteo", [p for _, p in batch])
+            ok = client.post_json("https://skywatch.astrofarm.eu/postmeteo", [p for _, p in batch])
             self.assertTrue(ok)
             # Verify explicit timeout tuple was passed
             _, kwargs, _ = fake_sess.calls[0]
@@ -196,7 +196,7 @@ class TestSkywatchClient(unittest.TestCase):
                     "local": "false",
                 },
                 "processor": {
-                    "cameraUploadURL": "https://rashley.es/pictureupload",
+                    "cameraUploadURL": "https://skywatch.astrofarm.eu/pictureupload",
                     "webPath": web_dir,
                     "web": {"rotate": 180, "resize": 0.5},
                 },
@@ -274,7 +274,7 @@ class TestSkywatchClient(unittest.TestCase):
                     "height": 480,
                     "suggestedTexp": 1.0,
                 },
-                "processor": {"cameraUploadURL": "https://rashley.es/pictureupload", "webPath": tmpdir},
+                "processor": {"cameraUploadURL": "https://skywatch.astrofarm.eu/pictureupload", "webPath": tmpdir},
             }
             with open(cfg_path, "wt", encoding="utf-8") as fh:
                 json.dump(cfg_dict, fh)
@@ -289,6 +289,51 @@ class TestSkywatchClient(unittest.TestCase):
             with patch("camera.subprocess.run", return_value=failed_proc):
                 cam.run_cycle()
             mock_proc.process.assert_not_called()
+
+    def test_camera_allows_up_to_four_retakes_per_cycle(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "test.cfg")
+            cfg_dict = {
+                "installPath": CLIENT_DIR,
+                "camera": {
+                    "name": "camera",
+                    "cadence": 60,
+                    "outputpath": tmpdir,
+                    "JSONpath": tmpdir,
+                    "width": 160,
+                    "height": 120,
+                    "suggestedTexp": 1.0,
+                },
+                "processor": {"cameraUploadURL": "https://skywatch.astrofarm.eu/pictureupload", "webPath": tmpdir},
+            }
+            with open(cfg_path, "wt", encoding="utf-8") as fh:
+                json.dump(cfg_dict, fh)
+            cfg_obj = config_mod.config(cfg_path)
+            cfg_obj.load()
+
+            mock_proc = MagicMock()
+            mock_proc.get_suggested_texp.return_value = 1.0
+            mock_proc.process.return_value = {"retake": True, "suggestedTexp": 2.5}
+            cam = camera.camera(cfg_obj, CLIENT_DIR, cfg_path, processor=mock_proc)
+            self.assertEqual(cam.max_retakes, 4)
+
+            def fake_take_image(sun_moon, filename="default"):
+                path = os.path.join(tmpdir, f"shot_{mock_proc.process.call_count}.jpg")
+                with open(path, "wb") as fh:
+                    fh.write(b"\xff\xd8\xff\xd9")
+                cam.savedFilename = path
+                cam.logData["timestamp"] = "20261213_220000"
+                cam.logData["exposure"] = 1.0
+                cam.logData["mostrecent"] = path
+                return True
+
+            with patch.object(cam, "takeImage", side_effect=fake_take_image) as take_mock, \
+                 patch.object(cam._stop_event, "wait", return_value=False):
+                cam.run_cycle()
+
+            # 1 initial capture + 4 retakes = 5 total attempts
+            self.assertEqual(take_mock.call_count, 5)
+            self.assertEqual(mock_proc.process.call_count, 5)
 
     def test_service_clean_shutdown_stops_all_workers(self):
         with tempfile.TemporaryDirectory() as tmpdir:
