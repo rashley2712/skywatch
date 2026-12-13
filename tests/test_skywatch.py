@@ -433,6 +433,127 @@ class TestSkywatchClient(unittest.TestCase):
             with open(led_file, "rt", encoding="utf-8") as fh:
                 self.assertEqual(fh.read().strip(), "off")
 
+    def test_night_deflat_pipeline_blends_twilight_and_uploads_optimized_web_image(self):
+        import nightdeflat
+
+        self.assertEqual(nightdeflat.compute_twilight_blend(-5.0), 0.0)
+        self.assertEqual(nightdeflat.compute_twilight_blend(-10.0), 0.0)
+        self.assertAlmostEqual(nightdeflat.compute_twilight_blend(-12.0), 0.5, places=3)
+        self.assertEqual(nightdeflat.compute_twilight_blend(-14.0), 1.0)
+        self.assertEqual(nightdeflat.compute_twilight_blend(-35.0), 1.0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            h, w = 180, 320
+            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+            sky_r = 45.0 + 18.0 * (xx / w)
+            sky_g = 140.0 + 25.0 * (yy / h)
+            sky_b = 180.0 + 20.0 * (xx / w)
+            master_u8 = np.clip(np.stack([sky_r, sky_g, sky_b], axis=-1), 0, 255).astype(np.uint8)
+            master_lin = nightdeflat.srgb_to_linear_lut(master_u8)
+
+            frame_u8 = master_u8.copy()
+            for sy, sx in [(40, 60), (55, 90), (70, 110)]:
+                frame_u8[sy - 1 : sy + 2, sx - 1 : sx + 2] = 250
+
+            master_path = os.path.join(tmpdir, "master_sky_night.npz")
+            nightdeflat.save_compact_master_sky(master_lin, master_path, target_size=(160, 90))
+
+            raw_dir = os.path.join(tmpdir, "raw")
+            json_dir = os.path.join(tmpdir, "json")
+            web_dir = os.path.join(tmpdir, "web")
+            os.makedirs(raw_dir, exist_ok=True)
+            os.makedirs(json_dir, exist_ok=True)
+
+            raw_path = os.path.join(raw_dir, "rehash_20261213_203000.jpg")
+            PIL.Image.fromarray(frame_u8, mode="RGB").save(raw_path, quality=98)
+            with open(os.path.join(json_dir, "rehash_20261213_203000.json"), "wt", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "timestamp": "20261213_203000",
+                        "filename": "rehash_20261213_203000.jpg",
+                        "ephemeris": {
+                            "night": True,
+                            "sunElevation": -35.0,
+                            "moonElevation": -10.0,
+                            "moonIllumination": 5.0,
+                        },
+                        "exposure": 40.0,
+                        "mode": "night",
+                    },
+                    fh,
+                )
+
+            uploaded_files = []
+
+            class StubNetClient:
+                def upload_image(self, file_path, url):
+                    uploaded_files.append((file_path, url))
+                    return True
+
+                def post_json(self, url, payload):
+                    return True
+
+            class DummyCfg:
+                identity = "rehash"
+                bandwidthlimited = 0
+                camera = {"JSONpath": json_dir, "suggestedTexp": 40.0}
+                processor = {
+                    "webPath": web_dir,
+                    "cameraUploadURL": "https://skywatch.astrofarm.eu/pictureupload",
+                    "web": {"rotate": 180, "resize": 0.5, "label": "sun moon"},
+                    "nightDeflat": {
+                        "enabled": True,
+                        "masterFile": master_path,
+                        "blendStartSunAlt": -10.0,
+                        "blendFullSunAlt": -14.0,
+                    },
+                }
+
+            proc = postprocess.ImageProcessor(
+                DummyCfg(),
+                net_client=StubNetClient(),
+                state_path=os.path.join(tmpdir, "state.json"),
+                hostname="rehash",
+            )
+            res = proc.process(raw_path, test_mode=False)
+            self.assertFalse(res["retake"])
+            self.assertTrue(res["uploaded"])
+            self.assertEqual(len(uploaded_files), 1)
+            self.assertEqual(uploaded_files[0][0], res["webFilename"])
+
+            # Uploaded web image should be 160x90, dark sky (median < 30), with stars preserved
+            web_arr = np.asarray(PIL.Image.open(res["webFilename"]).convert("RGB"))
+            self.assertEqual(web_arr.shape, (90, 160, 3))
+            self.assertLess(float(np.median(web_arr)), 30.0)
+            self.assertGreater(int(web_arr[20:, :].max()), 150)
+
+            # Raw file must remain untouched bright sky
+            raw_arr = np.asarray(PIL.Image.open(raw_path).convert("RGB"))
+            self.assertGreater(float(np.median(raw_arr)), 100.0)
+
+            # Daytime frame must skip nightDeflat cleanly
+            day_raw = os.path.join(raw_dir, "rehash_20261213_160000.jpg")
+            PIL.Image.fromarray(frame_u8, mode="RGB").save(day_raw, quality=98)
+            with open(os.path.join(json_dir, "rehash_20261213_160000.json"), "wt", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "timestamp": "20261213_160000",
+                        "filename": "rehash_20261213_160000.jpg",
+                        "ephemeris": {
+                            "night": False,
+                            "sunElevation": 10.0,
+                            "moonElevation": 5.0,
+                            "moonIllumination": 5.0,
+                        },
+                        "exposure": -1,
+                        "mode": "day",
+                    },
+                    fh,
+                )
+            day_res = proc.process(day_raw, test_mode=True)
+            day_web = np.asarray(PIL.Image.open(day_res["webFilename"]).convert("RGB"))
+            self.assertGreater(float(np.median(day_web)), 100.0)
+
 
 if __name__ == "__main__":
     unittest.main()

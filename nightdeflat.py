@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""Lightweight night-sky deflat and star-enhancement pipeline (pure NumPy + Pillow).
+
+Designed for Raspberry Pi Zero 2 W (float32, <30 MB peak working set at 1152x648):
+1. Hot-pixel suppression on isolated single-pixel outliers.
+2. Per-channel median-normalized flat division using a linear master clear-sky flat:
+   removes lens vignetting, dome spots, cyan AWB cast, and static bright foreground
+   without amplifying low-signal color channels.
+3. Scalar 25th-percentile interior floor subtraction (preserves real clouds cleanly).
+4. Lupton-style luminance-preserving asinh stretch with soft-knee noise gating,
+   subtle local star-peak lift, dark-sky chroma denoising, and fisheye bezel masking.
+"""
+
+from typing import Any, Dict, Optional, Sequence, Tuple
+
+import numpy as np
+import PIL.Image
+
+# Precomputed 256-entry sRGB -> linear float32 lookup table (fast & low-memory on Pi)
+_U8_NORM = np.arange(256, dtype=np.float32) / 255.0
+_SRGB_TO_LINEAR_LUT = np.where(
+    _U8_NORM <= 0.04045,
+    _U8_NORM / 12.92,
+    np.power((_U8_NORM + 0.055) / 1.055, 2.4),
+).astype(np.float32)
+
+
+def srgb_to_linear_lut(arr_u8: np.ndarray) -> np.ndarray:
+    """Fast LUT conversion from uint8 sRGB to linear light float32 in [0, 1]."""
+    return _SRGB_TO_LINEAR_LUT[arr_u8]
+
+
+def _box_blur_3x3(arr: np.ndarray) -> np.ndarray:
+    """Fast pure-NumPy 3x3 mean filter for 3D (H, W, C) float32 arrays."""
+    p = np.pad(arr, ((1, 1), (1, 1), (0, 0)), mode="edge")
+    return (
+        p[:-2, :-2]
+        + p[:-2, 1:-1]
+        + p[:-2, 2:]
+        + p[1:-1, :-2]
+        + p[1:-1, 1:-1]
+        + p[1:-1, 2:]
+        + p[2:, :-2]
+        + p[2:, 1:-1]
+        + p[2:, 2:]
+    ) * np.float32(1.0 / 9.0)
+
+
+def suppress_hot_pixels(rgb: np.ndarray, threshold_sigma: float = 7.0) -> np.ndarray:
+    """Replace isolated 1-pixel hot-pixel spikes without attenuating 2+ pixel stars."""
+    padded = np.pad(rgb, ((1, 1), (1, 1), (0, 0)), mode="edge")
+    ring = np.stack(
+        [
+            padded[:-2, :-2],
+            padded[:-2, 1:-1],
+            padded[:-2, 2:],
+            padded[1:-1, :-2],
+            padded[1:-1, 2:],
+            padded[2:, :-2],
+            padded[2:, 1:-1],
+            padded[2:, 2:],
+        ],
+        axis=0,
+    )
+    ring_med = np.median(ring, axis=0)
+    ring_max = np.max(ring, axis=0)
+    ring_mad = np.median(np.abs(ring - ring_med), axis=0) * np.float32(1.4826) + np.float32(1e-4)
+
+    # A true star elevates at least one neighbor; a hot pixel spikes far above every neighbor
+    is_hot = ((rgb - ring_med) > (np.float32(threshold_sigma) * ring_mad)) & (
+        (rgb - ring_max) > (np.float32(threshold_sigma) * ring_mad)
+    )
+    return np.where(is_hot, ring_med, rgb)
+
+
+def compute_twilight_blend(
+    sun_elevation: Optional[float],
+    start_alt: float = -10.0,
+    full_alt: float = -14.0,
+) -> float:
+    """Return blend weight in [0, 1]: 0 above start_alt, 1 below full_alt."""
+    if sun_elevation is None:
+        return 1.0
+    alt = float(sun_elevation)
+    if full_alt >= start_alt:
+        return 1.0 if alt <= full_alt else 0.0
+    if alt >= start_alt:
+        return 0.0
+    if alt <= full_alt:
+        return 1.0
+    return float((start_alt - alt) / (start_alt - full_alt))
+
+
+def resize_master_sky(master_lin: np.ndarray, target_size: Tuple[int, int]) -> np.ndarray:
+    """Resize a (H, W, 3) float32 linear master flat to target_size=(width, height)."""
+    target_w, target_h = int(target_size[0]), int(target_size[1])
+    if master_lin.shape[0] == target_h and master_lin.shape[1] == target_w:
+        return master_lin.astype(np.float32, copy=False)
+    channels = []
+    for c in range(3):
+        ch_img = PIL.Image.fromarray(master_lin[..., c].astype(np.float32), mode="F")
+        ch_resized = ch_img.resize((target_w, target_h), PIL.Image.Resampling.BILINEAR)
+        channels.append(np.asarray(ch_resized, dtype=np.float32))
+    return np.stack(channels, axis=-1)
+
+
+def load_master_sky(path: str, target_size: Optional[Tuple[int, int]] = None) -> np.ndarray:
+    """Load a linear master sky flat from .npz ('master' key) or .npy."""
+    if path.endswith(".npz"):
+        with np.load(path) as data:
+            master = np.asarray(data["master"], dtype=np.float32)
+    else:
+        master = np.asarray(np.load(path), dtype=np.float32)
+    if master.ndim != 3 or master.shape[2] != 3:
+        raise ValueError(f"Master sky must have shape (H, W, 3), got {master.shape}")
+    if target_size is not None:
+        master = resize_master_sky(master, target_size)
+    return np.clip(master, 1e-4, 1.0).astype(np.float32, copy=False)
+
+
+def save_compact_master_sky(master_lin: np.ndarray, out_path: str, target_size: Optional[Tuple[int, int]] = None) -> None:
+    """Save a compact float16 compressed .npz master sky flat suitable for Raspberry Pi."""
+    m = master_lin.astype(np.float32, copy=False)
+    if target_size is not None:
+        m = resize_master_sky(m, target_size)
+    np.savez_compressed(out_path, master=np.clip(m, 0.0, 1.0).astype(np.float16), linear=np.array(True))
+
+
+def night_deflat_array(
+    arr_u8: np.ndarray,
+    master_lin: np.ndarray,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> np.ndarray:
+    """Apply normalized linear sky-flat + Lupton luminance stretch to a uint8 RGB array."""
+    opts = cfg or {}
+    strength = float(opts.get("strength", 12.0))
+    softening = max(1e-4, float(opts.get("softening", 0.05)))
+    highlight = max(0.05, float(opts.get("highlight", 0.45)))
+    pedestal = float(opts.get("pedestal", 0.04))
+    noise_k = float(opts.get("noiseK", 2.8))
+    star_boost = float(opts.get("starBoost", 0.8))
+    wb_raw: Sequence[float] = opts.get("wbGains", (1.05, 1.0, 0.92))
+    wb = np.array([float(wb_raw[0]), float(wb_raw[1]), float(wb_raw[2])], dtype=np.float32)
+
+    h, w, _ = arr_u8.shape
+    m = resize_master_sky(master_lin, (w, h))
+    m = np.clip(m, 1e-4, 1.0)
+
+    f = suppress_hot_pixels(srgb_to_linear_lut(arr_u8), threshold_sigma=7.0)
+
+    y0, y1 = int(h * 0.15), int(h * 0.85)
+    x0, x1 = int(w * 0.15), int(w * 0.85)
+
+    # Normalize master per channel by its interior sky median so clear-sky gain stays ~1.0
+    m_med = np.median(m[y0:y1, x0:x1].reshape(-1, 3), axis=0).astype(np.float32)
+    flat_norm = m / np.maximum(m_med[None, None, :], np.float32(1e-3))
+    deflatted = f / np.maximum(flat_norm, np.float32(0.25))
+
+    # Anchor additive skyglow floor at 25th percentile (resilient to partial cloud cover)
+    floor = np.percentile(deflatted[y0:y1, x0:x1].reshape(-1, 3), 25, axis=0).astype(np.float32)
+    excess = (deflatted - floor[None, None, :]) * wb[None, None, :]
+
+    # Estimate pure sky noise sigma from the negative half of interior luminance residuals
+    ex_int = excess[y0:y1, x0:x1]
+    lum_int = (
+        np.float32(0.2126) * ex_int[..., 0]
+        + np.float32(0.7152) * ex_int[..., 1]
+        + np.float32(0.0722) * ex_int[..., 2]
+    )
+    med_l = float(np.median(lum_int))
+    lower = lum_int[lum_int <= med_l]
+    sigma = max(0.0015, float(1.4826 * np.median(np.abs(lower - med_l))) if lower.size > 100 else 0.006)
+
+    ex_pos = np.clip(excess, np.float32(0.0), None)
+    lum_raw = (
+        np.float32(0.2126) * ex_pos[..., 0]
+        + np.float32(0.7152) * ex_pos[..., 1]
+        + np.float32(0.0722) * ex_pos[..., 2]
+    )
+
+    if star_boost > 0.0:
+        local_bg = _box_blur_3x3(lum_raw[..., None])[..., 0]
+        star_excess = np.clip(lum_raw - local_bg - np.float32(3.0 * sigma), np.float32(0.0), None)
+        lum = lum_raw + np.float32(star_boost) * star_excess
+    else:
+        lum = lum_raw
+
+    # Soft-knee noise gating suppresses sky shot noise while preserving stars and clouds
+    thresh = np.float32(noise_k * sigma)
+    lum_above = np.clip(lum - np.float32(0.65) * thresh, np.float32(0.0), None)
+    lum_clean = lum_above * (lum_above / (lum_above + np.float32(0.85) * thresh + np.float32(1e-6)))
+
+    # Smooth fisheye bezel mask eliminates dark-corner amplification
+    m_lum = (
+        np.float32(0.2126) * flat_norm[..., 0]
+        + np.float32(0.7152) * flat_norm[..., 1]
+        + np.float32(0.0722) * flat_norm[..., 2]
+    )
+    bezel_mask = np.clip((m_lum - np.float32(0.12)) / np.float32(0.18), np.float32(0.0), np.float32(1.0))
+    lum_clean *= bezel_mask
+
+    # Lupton luminance-preserving asinh stretch
+    denom = np.float32(np.arcsinh(strength * (highlight / softening)))
+    lum_s = np.clip(
+        np.arcsinh(np.float32(strength / softening) * lum_clean) / denom,
+        np.float32(0.0),
+        np.float32(1.0),
+    )
+
+    # Preserve star hues while smoothing & damping chroma noise in dark sky regions
+    chroma = ex_pos - lum_raw[..., None]
+    snr_mask = np.clip(
+        (lum_raw - np.float32(1.5) * thresh) / (np.float32(5.0) * thresh + np.float32(1e-6)),
+        np.float32(0.0),
+        np.float32(1.0),
+    )[..., None]
+    chroma_clean = snr_mask * chroma + (np.float32(1.0) - snr_mask) * _box_blur_3x3(chroma) * np.float32(0.2)
+    rgb_clean = np.clip(lum_raw[..., None] + chroma_clean, np.float32(0.0), None)
+
+    out = rgb_clean * (lum_s / np.maximum(lum_raw, np.float32(1e-6)))[..., None]
+    ped = (
+        np.array([pedestal * 0.78, pedestal * 0.90, pedestal * 1.15], dtype=np.float32)
+        * bezel_mask[..., None]
+    )
+    out = ped + (np.float32(1.0) - ped) * np.clip(out, np.float32(0.0), np.float32(1.0))
+    return np.clip(np.rint(out * np.float32(255.0)), 0, 255).astype(np.uint8)
+
+
+def night_deflat_image(
+    image: PIL.Image.Image,
+    master_lin: np.ndarray,
+    cfg: Optional[Dict[str, Any]] = None,
+    blend: float = 1.0,
+) -> PIL.Image.Image:
+    """Apply night deflat to a PIL RGB image, optionally blending with the original."""
+    if blend <= 0.0:
+        return image
+    arr = np.asarray(image.convert("RGB"), dtype=np.uint8)
+    deflatted = night_deflat_array(arr, master_lin, cfg=cfg)
+    if blend < 1.0:
+        w = np.float32(blend)
+        mixed = np.clip(
+            np.rint(arr.astype(np.float32) * (np.float32(1.0) - w) + deflatted.astype(np.float32) * w),
+            0,
+            255,
+        ).astype(np.uint8)
+        return PIL.Image.fromarray(mixed, mode="RGB")
+    return PIL.Image.fromarray(deflatted, mode="RGB")

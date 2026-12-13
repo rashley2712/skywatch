@@ -6,6 +6,7 @@ import logging
 import os
 import socket
 import sys
+import time
 from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
@@ -15,6 +16,7 @@ from PIL import ImageDraw, ImageFont
 
 import config as config_mod
 import imagedata as imagedata_mod
+import nightdeflat as nightdeflat_mod
 from config import atomic_write_json
 from netclient import NetClient, OfflineQueue, default_queue_db_path, load_api_token
 
@@ -131,6 +133,8 @@ class ImageProcessor:
         self.offline_queue = offline_queue
         self.state_path = state_path or default_exposure_state_path(cfg)
         self._balance_cache: Optional[np.ndarray] = None
+        self._night_master_cache: Optional[np.ndarray] = None
+        self._night_master_key: Optional[Tuple[str, float, Tuple[int, int]]] = None
         self._suggested_texp: float = self._load_initial_texp()
 
     def _load_initial_texp(self) -> float:
@@ -185,6 +189,59 @@ class ImageProcessor:
 
         corrected = np.clip(np.rint(rgb_arr / self._balance_cache), 0, 255).astype(np.uint8)
         return PIL.Image.fromarray(corrected, mode="RGB")
+
+    def _apply_night_deflat(self, image: PIL.Image.Image, image_data: Any) -> Tuple[PIL.Image.Image, bool]:
+        proc_cfg = getattr(self.config, "processor", {}) or {}
+        nd_cfg = proc_cfg.get("nightDeflat") or {}
+        if not nd_cfg.get("enabled", False):
+            return image, False
+        if getattr(image_data, "mode", "day") != "night":
+            return image, False
+
+        ephem_data = getattr(image_data, "ephemeris", {}) or {}
+        sun_alt = ephem_data.get("sunElevation")
+        start_alt = float(nd_cfg.get("blendStartSunAlt", -10.0))
+        full_alt = float(nd_cfg.get("blendFullSunAlt", -14.0))
+        blend = nightdeflat_mod.compute_twilight_blend(sun_alt, start_alt=start_alt, full_alt=full_alt)
+        if blend <= 0.0:
+            return image, False
+
+        master_file = nd_cfg.get("masterFile")
+        if not master_file or not os.path.isfile(master_file):
+            logger.warning("nightDeflat enabled but masterFile missing (%s); skipping", master_file)
+            return image, False
+
+        try:
+            mtime = os.path.getmtime(master_file)
+            cache_key = (master_file, mtime, image.size)
+            if self._night_master_cache is None or self._night_master_key != cache_key:
+                self._night_master_cache = nightdeflat_mod.load_master_sky(master_file, target_size=image.size)
+                self._night_master_key = cache_key
+                logger.info(
+                    "Loaded nightDeflat master flat %s (%dx%d)",
+                    master_file,
+                    image.width,
+                    image.height,
+                )
+
+            t0 = time.monotonic()
+            out_img = nightdeflat_mod.night_deflat_image(
+                image,
+                self._night_master_cache,
+                cfg=nd_cfg,
+                blend=blend,
+            )
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            logger.info(
+                "Applied nightDeflat (sun=%.1f deg, blend=%.2f) in %.0fms",
+                float(sun_alt) if sun_alt is not None else -90.0,
+                blend,
+                elapsed_ms,
+            )
+            return out_img, True
+        except Exception as exc:
+            logger.warning("nightDeflat failed; falling back to original image: %s", exc)
+            return image, False
 
     def _resolve_upload_urls(self) -> Tuple[str, str]:
         proc_cfg = getattr(self.config, "processor", {}) or {}
@@ -288,15 +345,23 @@ class ImageProcessor:
             processed_filename = os.path.join(proc_cfg["processedpath"], os.path.basename(raw_filename))
             processed.save(processed_filename)
 
-        # Apply web transforms to the processed image (fixes bug where deflat never reached web)
+        # Apply web transforms to the processed image (resize -> nightDeflat -> rotate -> label)
+        # Resizing before nightDeflat matches web resolution (4x faster, 2x lower shot noise)
+        # and keeps the image in raw sensor orientation aligned with master_sky_night.npz.
         web_image = processed
         transforms = proc_cfg.get("web") or cam_cfg.get("transformations") or {}
-        if "rotate" in transforms:
-            web_image = web_image.rotate(transforms["rotate"])
         if "resize" in transforms:
             factor = float(transforms["resize"])
             new_size = (max(1, int(web_image.width * factor)), max(1, int(web_image.height * factor)))
             web_image = web_image.resize(new_size, PIL.Image.Resampling.LANCZOS)
+
+        web_image, night_deflatted = self._apply_night_deflat(web_image, image_data)
+        if night_deflatted:
+            image_data.setProperty("nightDeflat", True)
+            image_data.save()
+
+        if "rotate" in transforms:
+            web_image = web_image.rotate(transforms["rotate"])
 
         if getattr(self.config, "bandwidthlimited", 0) == 1 and web_image.width > 1014:
             scale = 1014.0 / web_image.width
