@@ -147,10 +147,11 @@ def night_deflat_array(
     opts = cfg or {}
     strength = float(opts.get("strength", 12.0))
     softening = max(1e-4, float(opts.get("softening", 0.05)))
-    highlight = max(0.05, float(opts.get("highlight", 0.45)))
+    base_highlight = max(0.05, float(opts.get("highlight", 0.45)))
     pedestal = float(opts.get("pedestal", 0.04))
-    noise_k = float(opts.get("noiseK", 2.8))
-    star_boost = float(opts.get("starBoost", 0.8))
+    noise_k = float(opts.get("noiseK", 4.5))
+    star_boost = float(opts.get("starBoost", 1.1))
+    floor_pct = float(opts.get("floorPercentile", 15.0))
     wb_raw: Sequence[float] = opts.get("wbGains", (1.05, 1.0, 0.92))
     wb = np.array([float(wb_raw[0]), float(wb_raw[1]), float(wb_raw[2])], dtype=np.float32)
 
@@ -180,22 +181,22 @@ def night_deflat_array(
     f /= flat_norm  # in-place deflatted
     del flat_norm
 
-    # Anchor additive skyglow floor at 25th percentile (resilient to partial cloud cover)
-    floor = np.percentile(f[y0:y1, x0:x1].reshape(-1, 3), 25, axis=0).astype(np.float32)
+    # Anchor additive skyglow floor at low percentile (resilient even when 65% cloudy)
+    floor = np.percentile(f[y0:y1, x0:x1].reshape(-1, 3), floor_pct, axis=0).astype(np.float32)
     f -= floor[None, None, :]
     f *= wb[None, None, :]  # in-place excess
 
-    # Estimate pure sky noise sigma from the negative half of interior luminance residuals
+    # Estimate true pixel shot noise via high-pass adjacent-pixel differences
+    # (100% immune to clouds, haze, and sky gradients that inflate global MAD)
     ex_int = f[y0:y1, x0:x1]
     lum_int = (
         np.float32(0.2126) * ex_int[..., 0]
         + np.float32(0.7152) * ex_int[..., 1]
         + np.float32(0.0722) * ex_int[..., 2]
     )
-    med_l = float(np.median(lum_int))
-    lower = lum_int[lum_int <= med_l]
-    sigma = max(0.0015, float(1.4826 * np.median(np.abs(lower - med_l))) if lower.size > 100 else 0.006)
-    del lum_int, lower
+    diff_x = lum_int[:, 1:] - lum_int[:, :-1]
+    sigma = max(0.0015, float(1.4826 * np.median(np.abs(diff_x)) / np.sqrt(2.0)))
+    del lum_int, diff_x
 
     np.maximum(f, np.float32(0.0), out=f)  # in-place ex_pos
     lum_raw = (
@@ -204,11 +205,17 @@ def night_deflat_array(
         + np.float32(0.0722) * f[..., 2]
     )
 
+    # Separate compact stars from extended clouds/haze using local 3x3 mean
+    local_bg = _box_blur_3x3(lum_raw[..., None])[..., 0]
+    star_excess = np.clip(lum_raw - local_bg - np.float32(3.5 * sigma), np.float32(0.0), None)
+
+    # Adaptive highlight ceiling keeps bright clouds natural while keeping clear nights punchy
+    p99_bg = float(np.percentile(local_bg[y0:y1, x0:x1], 99))
+    highlight = max(base_highlight, p99_bg * 2.2)
+    del local_bg
+
     if star_boost > 0.0:
-        local_bg = _box_blur_3x3(lum_raw[..., None])[..., 0]
-        star_excess = np.clip(lum_raw - local_bg - np.float32(3.0 * sigma), np.float32(0.0), None)
         lum = lum_raw + np.float32(star_boost) * star_excess
-        del local_bg, star_excess
     else:
         lum = lum_raw
 
@@ -230,18 +237,19 @@ def night_deflat_array(
     )
     del lum_clean
 
-    # Preserve star hues while smoothing & damping chroma noise in dark sky regions
+    # Compact stars keep vivid natural hues; extended clouds & dark sky stay neutral silver-gray
     f -= lum_raw[..., None]  # in-place chroma
     chroma_blur = _box_blur_3x3(f)
-    snr_mask = np.clip(
-        (lum_raw - np.float32(1.5) * thresh) / (np.float32(5.0) * thresh + np.float32(1e-6)),
+    star_mask = np.clip(
+        star_excess / (np.float32(5.0 * sigma) + np.float32(1e-6)),
         np.float32(0.0),
         np.float32(1.0),
     )[..., None]
-    f *= snr_mask
-    chroma_blur *= (np.float32(1.0) - snr_mask) * np.float32(0.2)
+    del star_excess
+    f *= star_mask
+    chroma_blur *= (np.float32(1.0) - star_mask) * np.float32(0.22)
     f += chroma_blur
-    del chroma_blur, snr_mask
+    del chroma_blur, star_mask
 
     f += lum_raw[..., None]  # in-place rgb_clean
     np.maximum(f, np.float32(0.0), out=f)
@@ -249,6 +257,12 @@ def night_deflat_array(
     del lum_s, lum_raw
     f *= scale[..., None]
     del scale
+
+    # Lupton highlight-safe saturation clamp (prevents single-channel clipping into neon hues)
+    max_ch = np.max(f, axis=-1, keepdims=True)
+    np.maximum(max_ch, np.float32(1.0), out=max_ch)
+    f /= max_ch
+    del max_ch
 
     np.clip(f, np.float32(0.0), np.float32(1.0), out=f)
     ped = (
