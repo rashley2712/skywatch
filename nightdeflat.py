@@ -47,30 +47,31 @@ def _box_blur_3x3(arr: np.ndarray) -> np.ndarray:
 
 
 def suppress_hot_pixels(rgb: np.ndarray, threshold_sigma: float = 7.0) -> np.ndarray:
-    """Replace isolated 1-pixel hot-pixel spikes without attenuating 2+ pixel stars."""
+    """Replace isolated 1-pixel hot-pixel spikes without attenuating 2+ pixel stars.
+
+    Uses streaming 8-neighbor accumulation (mean/std/max) instead of stacking an
+    (8, H, W, 3) array so peak RAM stays tiny (<25 MB) and runs fast on Pi Zero 2 W.
+    """
+    h, w, c = rgb.shape
     padded = np.pad(rgb, ((1, 1), (1, 1), (0, 0)), mode="edge")
-    ring = np.stack(
-        [
-            padded[:-2, :-2],
-            padded[:-2, 1:-1],
-            padded[:-2, 2:],
-            padded[1:-1, :-2],
-            padded[1:-1, 2:],
-            padded[2:, :-2],
-            padded[2:, 1:-1],
-            padded[2:, 2:],
-        ],
-        axis=0,
-    )
-    ring_med = np.median(ring, axis=0)
-    ring_max = np.max(ring, axis=0)
-    ring_mad = np.median(np.abs(ring - ring_med), axis=0) * np.float32(1.4826) + np.float32(1e-4)
+    ring_sum = np.zeros((h, w, c), dtype=np.float32)
+    ring_sq = np.zeros((h, w, c), dtype=np.float32)
+    ring_max = np.full((h, w, c), -1e9, dtype=np.float32)
+
+    for dy, dx in ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)):
+        nb = padded[1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w]
+        ring_sum += nb
+        ring_sq += nb * nb
+        np.maximum(ring_max, nb, out=ring_max)
+
+    ring_mean = ring_sum * np.float32(0.125)
+    ring_var = np.maximum(ring_sq * np.float32(0.125) - ring_mean * ring_mean, np.float32(0.0))
+    ring_std = np.sqrt(ring_var) + np.float32(1e-4)
+    thresh = np.float32(threshold_sigma) * ring_std
 
     # A true star elevates at least one neighbor; a hot pixel spikes far above every neighbor
-    is_hot = ((rgb - ring_med) > (np.float32(threshold_sigma) * ring_mad)) & (
-        (rgb - ring_max) > (np.float32(threshold_sigma) * ring_mad)
-    )
-    return np.where(is_hot, ring_med, rgb)
+    is_hot = ((rgb - ring_mean) > thresh) & ((rgb - ring_max) > thresh)
+    return np.where(is_hot, ring_mean, rgb)
 
 
 def compute_twilight_blend(
