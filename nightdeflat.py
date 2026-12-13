@@ -31,47 +31,58 @@ def srgb_to_linear_lut(arr_u8: np.ndarray) -> np.ndarray:
 
 
 def _box_blur_3x3(arr: np.ndarray) -> np.ndarray:
-    """Fast pure-NumPy 3x3 mean filter for 3D (H, W, C) float32 arrays."""
+    """Memory-frugal pure-NumPy 3x3 mean filter for 3D (H, W, C) float32 arrays."""
+    h, w, c = arr.shape
     p = np.pad(arr, ((1, 1), (1, 1), (0, 0)), mode="edge")
-    return (
-        p[:-2, :-2]
-        + p[:-2, 1:-1]
-        + p[:-2, 2:]
-        + p[1:-1, :-2]
-        + p[1:-1, 1:-1]
-        + p[1:-1, 2:]
-        + p[2:, :-2]
-        + p[2:, 1:-1]
-        + p[2:, 2:]
-    ) * np.float32(1.0 / 9.0)
+    acc = np.zeros((h, w, c), dtype=np.float32)
+    for dy in range(3):
+        for dx in range(3):
+            acc += p[dy : dy + h, dx : dx + w]
+    acc *= np.float32(1.0 / 9.0)
+    return acc
 
 
 def suppress_hot_pixels(rgb: np.ndarray, threshold_sigma: float = 7.0) -> np.ndarray:
     """Replace isolated 1-pixel hot-pixel spikes without attenuating 2+ pixel stars.
 
     Uses streaming 8-neighbor accumulation (mean/std/max) instead of stacking an
-    (8, H, W, 3) array so peak RAM stays tiny (<25 MB) and runs fast on Pi Zero 2 W.
+    (8, H, W, 3) array so peak RAM stays tiny and runs fast on Pi Zero 2 W.
     """
     h, w, c = rgb.shape
     padded = np.pad(rgb, ((1, 1), (1, 1), (0, 0)), mode="edge")
     ring_sum = np.zeros((h, w, c), dtype=np.float32)
     ring_sq = np.zeros((h, w, c), dtype=np.float32)
     ring_max = np.full((h, w, c), -1e9, dtype=np.float32)
+    tmp = np.empty((h, w, c), dtype=np.float32)
 
     for dy, dx in ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)):
         nb = padded[1 + dy : 1 + dy + h, 1 + dx : 1 + dx + w]
         ring_sum += nb
-        ring_sq += nb * nb
+        np.multiply(nb, nb, out=tmp)
+        ring_sq += tmp
         np.maximum(ring_max, nb, out=ring_max)
 
-    ring_mean = ring_sum * np.float32(0.125)
-    ring_var = np.maximum(ring_sq * np.float32(0.125) - ring_mean * ring_mean, np.float32(0.0))
-    ring_std = np.sqrt(ring_var) + np.float32(1e-4)
-    thresh = np.float32(threshold_sigma) * ring_std
+    del padded
+    ring_mean = ring_sum
+    ring_mean *= np.float32(0.125)
+    ring_sq *= np.float32(0.125)
+    np.multiply(ring_mean, ring_mean, out=tmp)
+    ring_sq -= tmp
+    np.maximum(ring_sq, np.float32(0.0), out=ring_sq)
+    np.sqrt(ring_sq, out=ring_sq)
+    ring_sq += np.float32(1e-4)
+    ring_sq *= np.float32(threshold_sigma)  # thresh
 
-    # A true star elevates at least one neighbor; a hot pixel spikes far above every neighbor
-    is_hot = ((rgb - ring_mean) > thresh) & ((rgb - ring_max) > thresh)
-    return np.where(is_hot, ring_mean, rgb)
+    np.subtract(rgb, ring_mean, out=tmp)
+    cond1 = tmp > ring_sq
+    np.subtract(rgb, ring_max, out=tmp)
+    cond2 = tmp > ring_sq
+    cond1 &= cond2
+    del ring_sq, ring_max, tmp, cond2
+
+    out = rgb.copy()
+    out[cond1] = ring_mean[cond1]
+    return out
 
 
 def compute_twilight_blend(
@@ -155,14 +166,27 @@ def night_deflat_array(
     # Normalize master per channel by its interior sky median so clear-sky gain stays ~1.0
     m_med = np.median(m[y0:y1, x0:x1].reshape(-1, 3), axis=0).astype(np.float32)
     flat_norm = m / np.maximum(m_med[None, None, :], np.float32(1e-3))
-    deflatted = f / np.maximum(flat_norm, np.float32(0.25))
+
+    # Smooth fisheye bezel mask (compute now so we can free flat_norm right after dividing)
+    m_lum = (
+        np.float32(0.2126) * flat_norm[..., 0]
+        + np.float32(0.7152) * flat_norm[..., 1]
+        + np.float32(0.0722) * flat_norm[..., 2]
+    )
+    bezel_mask = np.clip((m_lum - np.float32(0.12)) / np.float32(0.18), np.float32(0.0), np.float32(1.0))
+    del m_lum
+
+    np.maximum(flat_norm, np.float32(0.25), out=flat_norm)
+    f /= flat_norm  # in-place deflatted
+    del flat_norm
 
     # Anchor additive skyglow floor at 25th percentile (resilient to partial cloud cover)
-    floor = np.percentile(deflatted[y0:y1, x0:x1].reshape(-1, 3), 25, axis=0).astype(np.float32)
-    excess = (deflatted - floor[None, None, :]) * wb[None, None, :]
+    floor = np.percentile(f[y0:y1, x0:x1].reshape(-1, 3), 25, axis=0).astype(np.float32)
+    f -= floor[None, None, :]
+    f *= wb[None, None, :]  # in-place excess
 
     # Estimate pure sky noise sigma from the negative half of interior luminance residuals
-    ex_int = excess[y0:y1, x0:x1]
+    ex_int = f[y0:y1, x0:x1]
     lum_int = (
         np.float32(0.2126) * ex_int[..., 0]
         + np.float32(0.7152) * ex_int[..., 1]
@@ -171,18 +195,20 @@ def night_deflat_array(
     med_l = float(np.median(lum_int))
     lower = lum_int[lum_int <= med_l]
     sigma = max(0.0015, float(1.4826 * np.median(np.abs(lower - med_l))) if lower.size > 100 else 0.006)
+    del lum_int, lower
 
-    ex_pos = np.clip(excess, np.float32(0.0), None)
+    np.maximum(f, np.float32(0.0), out=f)  # in-place ex_pos
     lum_raw = (
-        np.float32(0.2126) * ex_pos[..., 0]
-        + np.float32(0.7152) * ex_pos[..., 1]
-        + np.float32(0.0722) * ex_pos[..., 2]
+        np.float32(0.2126) * f[..., 0]
+        + np.float32(0.7152) * f[..., 1]
+        + np.float32(0.0722) * f[..., 2]
     )
 
     if star_boost > 0.0:
         local_bg = _box_blur_3x3(lum_raw[..., None])[..., 0]
         star_excess = np.clip(lum_raw - local_bg - np.float32(3.0 * sigma), np.float32(0.0), None)
         lum = lum_raw + np.float32(star_boost) * star_excess
+        del local_bg, star_excess
     else:
         lum = lum_raw
 
@@ -190,15 +216,10 @@ def night_deflat_array(
     thresh = np.float32(noise_k * sigma)
     lum_above = np.clip(lum - np.float32(0.65) * thresh, np.float32(0.0), None)
     lum_clean = lum_above * (lum_above / (lum_above + np.float32(0.85) * thresh + np.float32(1e-6)))
-
-    # Smooth fisheye bezel mask eliminates dark-corner amplification
-    m_lum = (
-        np.float32(0.2126) * flat_norm[..., 0]
-        + np.float32(0.7152) * flat_norm[..., 1]
-        + np.float32(0.0722) * flat_norm[..., 2]
-    )
-    bezel_mask = np.clip((m_lum - np.float32(0.12)) / np.float32(0.18), np.float32(0.0), np.float32(1.0))
     lum_clean *= bezel_mask
+    del lum_above
+    if lum is not lum_raw:
+        del lum
 
     # Lupton luminance-preserving asinh stretch
     denom = np.float32(np.arcsinh(strength * (highlight / softening)))
@@ -207,24 +228,41 @@ def night_deflat_array(
         np.float32(0.0),
         np.float32(1.0),
     )
+    del lum_clean
 
     # Preserve star hues while smoothing & damping chroma noise in dark sky regions
-    chroma = ex_pos - lum_raw[..., None]
+    f -= lum_raw[..., None]  # in-place chroma
+    chroma_blur = _box_blur_3x3(f)
     snr_mask = np.clip(
         (lum_raw - np.float32(1.5) * thresh) / (np.float32(5.0) * thresh + np.float32(1e-6)),
         np.float32(0.0),
         np.float32(1.0),
     )[..., None]
-    chroma_clean = snr_mask * chroma + (np.float32(1.0) - snr_mask) * _box_blur_3x3(chroma) * np.float32(0.2)
-    rgb_clean = np.clip(lum_raw[..., None] + chroma_clean, np.float32(0.0), None)
+    f *= snr_mask
+    chroma_blur *= (np.float32(1.0) - snr_mask) * np.float32(0.2)
+    f += chroma_blur
+    del chroma_blur, snr_mask
 
-    out = rgb_clean * (lum_s / np.maximum(lum_raw, np.float32(1e-6)))[..., None]
+    f += lum_raw[..., None]  # in-place rgb_clean
+    np.maximum(f, np.float32(0.0), out=f)
+    scale = lum_s / np.maximum(lum_raw, np.float32(1e-6))
+    del lum_s, lum_raw
+    f *= scale[..., None]
+    del scale
+
+    np.clip(f, np.float32(0.0), np.float32(1.0), out=f)
     ped = (
         np.array([pedestal * 0.78, pedestal * 0.90, pedestal * 1.15], dtype=np.float32)
         * bezel_mask[..., None]
     )
-    out = ped + (np.float32(1.0) - ped) * np.clip(out, np.float32(0.0), np.float32(1.0))
-    return np.clip(np.rint(out * np.float32(255.0)), 0, 255).astype(np.uint8)
+    del bezel_mask
+    f *= np.float32(1.0) - ped
+    f += ped
+    del ped
+    f *= np.float32(255.0)
+    np.rint(f, out=f)
+    np.clip(f, np.float32(0.0), np.float32(255.0), out=f)
+    return f.astype(np.uint8)
 
 
 def night_deflat_image(
