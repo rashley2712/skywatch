@@ -138,12 +138,96 @@ def save_compact_master_sky(master_lin: np.ndarray, out_path: str, target_size: 
     np.savez_compressed(out_path, master=np.clip(m, 0.0, 1.0).astype(np.float16), linear=np.array(True))
 
 
+def fit_poly_background(
+    img: np.ndarray,
+    valid_mask: np.ndarray,
+    degree: int = 3,
+    iters: int = 4,
+    hi_sigma: float = 1.2,
+    lo_sigma: float = 3.0,
+    cubic_reg: float = 0.08,
+    grid_w: int = 96,
+    grid_h: int = 54,
+) -> np.ndarray:
+    """Fit an iteratively asymmetric-sigma-clipped 2D polynomial background per channel.
+
+    Removes smooth time-varying gradients (stray porch lights, changing city skyglow,
+    moonlight) while asymmetric clipping leaves both stars and discrete clouds above
+    the fitted surface. Pure NumPy, ~20ms on desktop / ~150ms on Pi Zero 2 W.
+    """
+    h, w, _ = img.shape
+    ys = np.linspace(0, h - 1, min(grid_h, h)).astype(np.int32)
+    xs = np.linspace(0, w - 1, min(grid_w, w)).astype(np.int32)
+    gh, gw = len(ys), len(xs)
+    sub = img[np.ix_(ys, xs)]
+    sub_mask = valid_mask[np.ix_(ys, xs)]
+
+    yn = np.linspace(-1.0, 1.0, gh, dtype=np.float32)
+    xn = np.linspace(-1.0, 1.0, gw, dtype=np.float32)
+    xx, yy = np.meshgrid(xn, yn)
+    xf = xx.ravel()
+    yf = yy.ravel()
+
+    cols = [np.ones_like(xf), xf, yf]
+    if degree >= 2:
+        cols.extend([xf * xf, xf * yf, yf * yf])
+    if degree >= 3:
+        cols.extend([xf * xf * xf, xf * xf * yf, xf * yf * yf, yf * yf * yf])
+    a_sub = np.stack(cols, axis=1)
+
+    n_terms = a_sub.shape[1]
+    reg_diag = np.zeros(n_terms, dtype=np.float32)
+    if degree >= 3 and cubic_reg > 0.0:
+        reg_diag[6:] = np.float32(cubic_reg * float(gw * gh) * 0.05)
+
+    m_flat = sub_mask.ravel()
+    bg_sub = np.zeros((gh, gw, 3), dtype=np.float32)
+    for c in range(3):
+        z = sub[..., c].ravel().astype(np.float32)
+        keep = m_flat.copy()
+        coef = None
+        for _ in range(iters):
+            if int(np.count_nonzero(keep)) < max(20, n_terms + 4):
+                break
+            ak = a_sub[keep]
+            zk = z[keep]
+            ata = ak.T @ ak
+            if degree >= 3 and cubic_reg > 0.0:
+                ata = ata + np.diag(reg_diag)
+            atz = ak.T @ zk
+            try:
+                coef = np.linalg.solve(ata, atz)
+            except np.linalg.LinAlgError:
+                coef, _, _, _ = np.linalg.lstsq(ak, zk, rcond=None)
+            resid = z - (a_sub @ coef)
+            r_valid = resid[keep]
+            med = float(np.median(r_valid))
+            mad = max(1e-4, float(1.4826 * np.median(np.abs(r_valid - med))))
+            keep = m_flat & (resid <= med + hi_sigma * mad) & (resid >= med - lo_sigma * mad)
+
+        if coef is not None:
+            bg_sub[..., c] = (a_sub @ coef).reshape(gh, gw)
+        elif np.any(m_flat):
+            bg_sub[..., c] = float(np.percentile(z[m_flat], 15.0))
+
+    return np.stack(
+        [
+            np.asarray(
+                PIL.Image.fromarray(bg_sub[..., c], mode="F").resize((w, h), PIL.Image.Resampling.BICUBIC),
+                dtype=np.float32,
+            )
+            for c in range(3)
+        ],
+        axis=-1,
+    )
+
+
 def night_deflat_array(
     arr_u8: np.ndarray,
     master_lin: np.ndarray,
     cfg: Optional[Dict[str, Any]] = None,
 ) -> np.ndarray:
-    """Apply normalized linear sky-flat + Lupton luminance stretch to a uint8 RGB array."""
+    """Apply normalized linear sky-flat + 2D smooth gradient removal + Lupton stretch."""
     opts = cfg or {}
     strength = float(opts.get("strength", 12.0))
     softening = max(1e-4, float(opts.get("softening", 0.05)))
@@ -152,6 +236,8 @@ def night_deflat_array(
     noise_k = float(opts.get("noiseK", 4.5))
     star_boost = float(opts.get("starBoost", 1.1))
     floor_pct = float(opts.get("floorPercentile", 15.0))
+    poly_degree = int(opts.get("bgPolyDegree", 3))
+    poly_reg = float(opts.get("bgPolyReg", 0.08))
     wb_raw: Sequence[float] = opts.get("wbGains", (1.05, 1.0, 0.92))
     wb = np.array([float(wb_raw[0]), float(wb_raw[1]), float(wb_raw[2])], dtype=np.float32)
 
@@ -168,7 +254,7 @@ def night_deflat_array(
     m_med = np.median(m[y0:y1, x0:x1].reshape(-1, 3), axis=0).astype(np.float32)
     flat_norm = m / np.maximum(m_med[None, None, :], np.float32(1e-3))
 
-    # Smooth fisheye bezel mask (compute now so we can free flat_norm right after dividing)
+    # Smooth fisheye bezel + saturated foreground wall masks
     m_lum = (
         np.float32(0.2126) * flat_norm[..., 0]
         + np.float32(0.7152) * flat_norm[..., 1]
@@ -176,14 +262,25 @@ def night_deflat_array(
     )
     bezel_mask = np.clip((m_lum - np.float32(0.12)) / np.float32(0.18), np.float32(0.0), np.float32(1.0))
     del m_lum
+    m_max = np.max(m, axis=-1)
+    wall_mask = np.clip((np.float32(0.92) - m_max) / np.float32(0.14), np.float32(0.0), np.float32(1.0))
+    sky_mask = bezel_mask * wall_mask
+    valid_sky = (bezel_mask > np.float32(0.85)) & (m_max < np.float32(0.78))
+    del m_max, wall_mask
 
     np.maximum(flat_norm, np.float32(0.25), out=flat_norm)
     f /= flat_norm  # in-place deflatted
     del flat_norm
 
-    # Anchor additive skyglow floor at low percentile (resilient even when 65% cloudy)
-    floor = np.percentile(f[y0:y1, x0:x1].reshape(-1, 3), floor_pct, axis=0).astype(np.float32)
-    f -= floor[None, None, :]
+    # Subtract smooth 2D polynomial background (or scalar floor if bgPolyDegree <= 0)
+    if poly_degree >= 1 and int(np.count_nonzero(valid_sky)) >= 100:
+        bg = fit_poly_background(f, valid_sky, degree=poly_degree, cubic_reg=poly_reg)
+        f -= bg
+        del bg
+    else:
+        floor = np.percentile(f[y0:y1, x0:x1].reshape(-1, 3), floor_pct, axis=0).astype(np.float32)
+        f -= floor[None, None, :]
+    del valid_sky
     f *= wb[None, None, :]  # in-place excess
 
     # Estimate true pixel shot noise via high-pass adjacent-pixel differences
@@ -223,8 +320,8 @@ def night_deflat_array(
     thresh = np.float32(noise_k * sigma)
     lum_above = np.clip(lum - np.float32(0.65) * thresh, np.float32(0.0), None)
     lum_clean = lum_above * (lum_above / (lum_above + np.float32(0.85) * thresh + np.float32(1e-6)))
-    lum_clean *= bezel_mask
-    del lum_above
+    lum_clean *= sky_mask
+    del lum_above, sky_mask
     if lum is not lum_raw:
         del lum
 

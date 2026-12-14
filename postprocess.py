@@ -60,13 +60,14 @@ def compute_night_exposure(exp_time: float, median: float) -> Tuple[float, bool]
     new_exp = base_exp
     retake = False
 
-    if median > 240:
-        new_exp = base_exp * 0.50
+    if median > 235:
+        new_exp = base_exp * 0.25
         retake = True
     elif median > 200:
-        new_exp = base_exp * 0.75
+        new_exp = base_exp * 0.50
+        retake = True
     elif median > 120:
-        new_exp = base_exp * 0.90
+        new_exp = base_exp * 0.85
     elif median < 60:
         new_exp = base_exp * 2.50
         retake = True
@@ -379,7 +380,12 @@ class ImageProcessor:
         web_path = proc_cfg.get("webPath", os.path.dirname(raw_filename))
         os.makedirs(web_path, exist_ok=True)
         web_filename = os.path.join(web_path, os.path.basename(raw_filename))
-        web_image.save(web_filename, quality=88, optimize=True)
+        web_tmp = f"{web_filename}.tmp"
+        if web_filename.lower().endswith(".png"):
+            web_image.save(web_tmp, format="PNG")
+        else:
+            web_image.save(web_tmp, format="JPEG", quality=88, optimize=True)
+        os.replace(web_tmp, web_filename)
 
         uploaded = False
         if not test_mode and self.net_client is not None:

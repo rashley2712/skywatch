@@ -553,6 +553,27 @@ class TestSkywatchClient(unittest.TestCase):
             day_res = proc.process(day_raw, test_mode=True)
             day_web = np.asarray(PIL.Image.open(day_res["webFilename"]).convert("RGB"))
             self.assertGreater(float(np.median(day_web)), 100.0)
+            self.assertFalse(os.path.exists(f"{day_res['webFilename']}.tmp"))
+
+            # Verify 2D polynomial background removes strong time-varying stray-light glare not in master
+            glare = np.clip(60.0 * (1.0 - xx / w) ** 2, 0, 80)
+            glare_frame = np.clip(frame_u8.astype(np.float32) + glare[..., None], 0, 255).astype(np.uint8)
+            out_poly = nightdeflat.night_deflat_array(
+                glare_frame,
+                master_lin,
+                cfg={"bgPolyDegree": 3, "bgPolyReg": 0.08},
+            )
+            self.assertLess(float(np.median(out_poly)), 20.0)
+            # Stars inside glare zone remain bright
+            self.assertGreater(int(out_poly[35:75, 55:115].max()), 150)
+
+            # Verify fast dawn ramp-down avoids whiteout frames
+            dawn_exp, dawn_retake = postprocess.compute_night_exposure(20.0, 210.0)
+            self.assertEqual(dawn_exp, 10.0)
+            self.assertTrue(dawn_retake)
+            sat_exp, sat_retake = postprocess.compute_night_exposure(20.0, 245.0)
+            self.assertEqual(sat_exp, 5.0)
+            self.assertTrue(sat_retake)
 
 
 if __name__ == "__main__":
