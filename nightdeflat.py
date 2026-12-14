@@ -237,13 +237,18 @@ def night_deflat_array(
     star_boost = float(opts.get("starBoost", 1.1))
     floor_pct = float(opts.get("floorPercentile", 15.0))
     poly_degree = int(opts.get("bgPolyDegree", 3))
-    poly_reg = float(opts.get("bgPolyReg", 0.08))
-    wb_raw: Sequence[float] = opts.get("wbGains", (1.05, 1.0, 0.92))
+    poly_reg = float(opts.get("bgPolyReg", 0.12))
+    wb_raw: Sequence[float] = opts.get("wbGains", (1.24, 1.0, 1.08))
     wb = np.array([float(wb_raw[0]), float(wb_raw[1]), float(wb_raw[2])], dtype=np.float32)
 
     h, w, _ = arr_u8.shape
     m = resize_master_sky(master_lin, (w, h))
     m = np.clip(m, 1e-4, 1.0)
+
+    raw_max_u8 = np.max(arr_u8, axis=-1).astype(np.float32)
+    sat_core_w = np.clip((raw_max_u8 - np.float32(205.0)) / np.float32(45.0), np.float32(0.0), np.float32(1.0))
+    raw_sat = raw_max_u8 > np.float32(225.0)
+    del raw_max_u8
 
     f = suppress_hot_pixels(srgb_to_linear_lut(arr_u8), threshold_sigma=7.0)
 
@@ -265,16 +270,35 @@ def night_deflat_array(
     m_max = np.max(m, axis=-1)
     wall_mask = np.clip((np.float32(0.92) - m_max) / np.float32(0.14), np.float32(0.0), np.float32(1.0))
     sky_mask = bezel_mask * wall_mask
-    valid_sky = (bezel_mask > np.float32(0.85)) & (m_max < np.float32(0.78))
-    del m_max, wall_mask
+    valid_sky = (bezel_mask > np.float32(0.85)) & (m_max < np.float32(0.78)) & (~raw_sat)
+    del m_max, wall_mask, raw_sat
 
     np.maximum(flat_norm, np.float32(0.25), out=flat_norm)
     f /= flat_norm  # in-place deflatted
     del flat_norm
 
-    # Subtract smooth 2D polynomial background (or scalar floor if bgPolyDegree <= 0)
+    # Subtract smooth 2D polynomial background (pre-excluding lunar glare / bright cloud cores)
     if poly_degree >= 1 and int(np.count_nonzero(valid_sky)) >= 100:
-        bg = fit_poly_background(f, valid_sky, degree=poly_degree, cubic_reg=poly_reg)
+        f_lum_tmp = (
+            np.float32(0.2126) * f[..., 0]
+            + np.float32(0.7152) * f[..., 1]
+            + np.float32(0.0722) * f[..., 2]
+        )
+        vals = f_lum_tmp[valid_sky]
+        p50 = float(np.median(vals))
+        mad0 = max(1e-3, float(1.4826 * np.median(np.abs(vals - p50))))
+        poly_mask = valid_sky & (f_lum_tmp <= np.float32(p50 + 4.0 * mad0))
+        if int(np.count_nonzero(poly_mask)) >= 100:
+            valid_sky = poly_mask
+        del f_lum_tmp, poly_mask
+        bg = fit_poly_background(
+            f,
+            valid_sky,
+            degree=poly_degree,
+            cubic_reg=poly_reg,
+            hi_sigma=1.15,
+            lo_sigma=2.8,
+        )
         f -= bg
         del bg
     else:
@@ -302,28 +326,31 @@ def night_deflat_array(
         + np.float32(0.0722) * f[..., 2]
     )
 
-    # Separate compact stars from extended clouds/haze using local 3x3 mean
-    local_bg = _box_blur_3x3(lum_raw[..., None])[..., 0]
-    star_excess = np.clip(lum_raw - local_bg - np.float32(3.5 * sigma), np.float32(0.0), None)
+    # Separate compact stars from extended clouds/lunar halo via two-pass 3x3 (5x5 tent) smooth background
+    smooth_bg = _box_blur_3x3(_box_blur_3x3(lum_raw[..., None]))[..., 0]
+    detail = lum_raw - smooth_bg
+
+    # Poisson-aware local noise threshold prevents shot noise inside bright clouds/moon halo from stippling
+    local_sigma = np.float32(sigma) * np.sqrt(
+        np.float32(1.0) + smooth_bg / np.float32(max(3.0 * sigma, 0.012))
+    )
+    star_excess = np.clip(detail - np.float32(3.2) * local_sigma, np.float32(0.0), None)
+    del detail
 
     # Adaptive highlight ceiling keeps bright clouds natural while keeping clear nights punchy
-    p99_bg = float(np.percentile(local_bg[y0:y1, x0:x1], 99))
+    p99_bg = float(np.percentile(smooth_bg[y0:y1, x0:x1], 99))
     highlight = max(base_highlight, p99_bg * 2.2)
-    del local_bg
 
-    if star_boost > 0.0:
-        lum = lum_raw + np.float32(star_boost) * star_excess
-    else:
-        lum = lum_raw
-
-    # Soft-knee noise gating suppresses sky shot noise while preserving stars and clouds
+    # Gate smooth extended background cleanly without pixel-level salt-and-pepper stippling, then add stars
     thresh = np.float32(noise_k * sigma)
-    lum_above = np.clip(lum - np.float32(0.65) * thresh, np.float32(0.0), None)
-    lum_clean = lum_above * (lum_above / (lum_above + np.float32(0.85) * thresh + np.float32(1e-6)))
-    lum_clean *= sky_mask
-    del lum_above, sky_mask
-    if lum is not lum_raw:
-        del lum
+    bg_above = np.clip(smooth_bg - np.float32(0.65) * thresh, np.float32(0.0), None)
+    del smooth_bg
+    bg_clean = bg_above * (bg_above / (bg_above + np.float32(0.95) * thresh + np.float32(1e-6)))
+    del bg_above
+
+    star_clean = star_excess * (star_excess / (star_excess + np.float32(1.2) * local_sigma + np.float32(1e-6)))
+    lum_clean = (bg_clean + np.float32(1.0 + max(0.0, star_boost)) * star_clean) * sky_mask
+    del bg_clean, star_clean, sky_mask
 
     # Lupton luminance-preserving asinh stretch
     denom = np.float32(np.arcsinh(strength * (highlight / softening)))
@@ -338,15 +365,18 @@ def night_deflat_array(
     f -= lum_raw[..., None]  # in-place chroma
     chroma_blur = _box_blur_3x3(f)
     star_mask = np.clip(
-        star_excess / (np.float32(5.0 * sigma) + np.float32(1e-6)),
+        star_excess / (np.float32(4.5) * local_sigma + np.float32(1e-6)),
         np.float32(0.0),
         np.float32(1.0),
     )[..., None]
-    del star_excess
+    del star_excess, local_sigma
     f *= star_mask
-    chroma_blur *= (np.float32(1.0) - star_mask) * np.float32(0.22)
+    chroma_blur *= (np.float32(1.0) - star_mask) * np.float32(0.18)
     f += chroma_blur
     del chroma_blur, star_mask
+    # Smoothly neutralize saturated JPEG star cores so single-channel clipping never turns bright stars green
+    f *= (np.float32(1.0) - np.float32(0.90) * sat_core_w)[..., None]
+    del sat_core_w
 
     f += lum_raw[..., None]  # in-place rgb_clean
     np.maximum(f, np.float32(0.0), out=f)
@@ -355,11 +385,12 @@ def night_deflat_array(
     f *= scale[..., None]
     del scale
 
-    # Lupton highlight-safe saturation clamp (prevents single-channel clipping into neon hues)
+    # Lupton highlight-safe saturation clamp + astronomical Average-Neutral SCNR (prevents green clipped stars)
     max_ch = np.max(f, axis=-1, keepdims=True)
     np.maximum(max_ch, np.float32(1.0), out=max_ch)
     f /= max_ch
     del max_ch
+    np.minimum(f[..., 1], np.float32(0.53) * (f[..., 0] + f[..., 2]), out=f[..., 1])
 
     np.clip(f, np.float32(0.0), np.float32(1.0), out=f)
     ped = (
@@ -389,7 +420,7 @@ def assess_night_deflat_quality(
     opts = cfg or {}
     min_dark_frac = float(opts.get("minDarkFraction", 0.56))
     max_med_luma = float(opts.get("maxMedianLuma", 15.0))
-    min_sharp_stars = float(opts.get("minSharpStars", 800))
+    min_sharp_stars = float(opts.get("minSharpStars", 110))
 
     h, w, _ = deflatted_u8.shape
     y0, y1 = int(h * 0.15), int(h * 0.85)
@@ -404,15 +435,40 @@ def assess_night_deflat_quality(
     dark_frac = float(np.mean(lum < np.float32(35.0)))
     med_luma = float(np.median(lum))
 
-    # Count compact 3x3 local maxima standing sharply above a dark local neighborhood
-    # (wide blurry dew/frost bokeh disks are flat over 3x3 and do not pass)
-    bg3 = _box_blur_3x3(lum[..., None])[..., 0]
+    # Count genuine multi-pixel optical PSF stars standing above a quiet dark radius-3 outer ring.
+    # Rejects both wide blurry dew/frost bokeh disks (high r_mean / low prominence) and
+    # isolated 1-pixel noise or ragged cloud/dew edge grain (high r_max - r_mean or low nb_second).
     ih, iw = lum.shape
-    padded = np.pad(lum, ((1, 1), (1, 1)), mode="edge")
+    padded = np.pad(lum, ((3, 3), (3, 3)), mode="edge")
+    nb_up_max = np.full((ih, iw), -1.0, dtype=np.float32)
+    nb_dn_max = np.full((ih, iw), -1.0, dtype=np.float32)
     nb_max = np.full((ih, iw), -1.0, dtype=np.float32)
-    for dy, dx in ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)):
-        np.maximum(nb_max, padded[1 + dy : 1 + dy + ih, 1 + dx : 1 + dx + iw], out=nb_max)
-    is_peak = (lum > nb_max) & ((lum - bg3) > np.float32(22.0)) & (bg3 < np.float32(45.0))
+    nb_second = np.full((ih, iw), -1.0, dtype=np.float32)
+    for idx_nb, (dy, dx) in enumerate(((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))):
+        nb = padded[3 + dy : 3 + dy + ih, 3 + dx : 3 + dx + iw]
+        if idx_nb < 4:
+            np.maximum(nb_up_max, nb, out=nb_up_max)
+        else:
+            np.maximum(nb_dn_max, nb, out=nb_dn_max)
+        take_max = nb > nb_max
+        nb_second = np.where(take_max, nb_max, np.maximum(nb_second, nb))
+        nb_max = np.where(take_max, nb, nb_max)
+
+    # Radius ~4 outer ring (8 points at r=4..4.24 px); use median so a nearby star or bright wing doesn't veto
+    ring_pts = ((-4, 0), (4, 0), (0, -4), (0, 4), (-3, -3), (-3, 3), (3, -3), (3, 3))
+    padded4 = np.pad(lum, ((4, 4), (4, 4)), mode="edge")
+    ring_stack = np.stack([padded4[4 + dy : 4 + dy + ih, 4 + dx : 4 + dx + iw] for dy, dx in ring_pts], axis=0)
+    r_med = np.median(ring_stack, axis=0)
+    del padded4, ring_stack
+
+    # Lexicographic local-max tie-breaking (> upstream 4, >= downstream 4) counts saturated/2px-tied star peaks once
+    is_local_max = (lum > nb_up_max) & (lum >= nb_dn_max)
+    is_peak = (
+        is_local_max
+        & ((lum - r_med) > np.float32(22.0))
+        & (r_med < np.float32(36.0))
+        & ((nb_second - r_med) > np.float32(5.0))
+    )
     sharp_stars = int(np.count_nonzero(is_peak))
 
     # Scale star count threshold proportionally by frame area (calibrated at 1152x648)

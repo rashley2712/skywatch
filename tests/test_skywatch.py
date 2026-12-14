@@ -608,17 +608,32 @@ class TestSkywatchClient(unittest.TestCase):
             self.assertGreater(float(np.median(day_web)), 100.0)
             self.assertFalse(os.path.exists(f"{day_res['webFilename']}.tmp"))
 
-            # Verify 2D polynomial background removes strong time-varying stray-light glare not in master
+            # Verify 2D polynomial background removes strong time-varying stray-light glare + saturated Moon corner
             glare = np.clip(60.0 * (1.0 - xx / w) ** 2, 0, 80)
             glare_frame = np.clip(frame_u8.astype(np.float32) + glare[..., None], 0, 255).astype(np.uint8)
+            glare_frame[130:165, 20:55] = 255  # saturated lunar disk in corner
+            # Inject a green-clipped bright planet/star core to verify SCNR prevents emerald-green artifacts
+            glare_frame[79:82, 199:202] = np.array([115, 255, 195], dtype=np.uint8)
             out_poly = nightdeflat.night_deflat_array(
                 glare_frame,
                 master_lin,
-                cfg={"bgPolyDegree": 3, "bgPolyReg": 0.08},
+                cfg={"bgPolyDegree": 3, "bgPolyReg": 0.12},
             )
             self.assertLess(float(np.median(out_poly)), 20.0)
             # Stars inside glare zone remain bright
             self.assertGreater(int(out_poly[35:75, 55:115].max()), 150)
+            # Clipped star core must not render emerald green
+            planet_patch = out_poly[78:83, 198:203].astype(np.float32)
+            py, px = np.unravel_index(np.argmax(planet_patch[..., 1]), planet_patch.shape[:2])
+            pr, pg, pb = planet_patch[py, px]
+            self.assertLessEqual(pg, 0.56 * (pr + pb) + 2.0)
+
+            # Verify 1-pixel salt-and-pepper noise speckles do NOT fool multi-pixel PSF star detector
+            speckle_img = np.full((180, 320, 3), 10, dtype=np.uint8)
+            speckle_img[30:150:6, 50:270:6] = 180  # ratusan isolated 1px spikes without PSF wings
+            q_speckle = nightdeflat.assess_night_deflat_quality(speckle_img, cfg={"minSharpStars": 110})
+            self.assertEqual(q_speckle["sharpStars"], 0)
+            self.assertFalse(q_speckle["ok"])
 
             # Verify fast dawn ramp-down avoids whiteout frames
             dawn_exp, dawn_retake = postprocess.compute_night_exposure(20.0, 210.0)
