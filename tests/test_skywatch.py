@@ -452,7 +452,11 @@ class TestSkywatchClient(unittest.TestCase):
             master_lin = nightdeflat.srgb_to_linear_lut(master_u8)
 
             frame_u8 = master_u8.copy()
-            for sy, sx in [(40, 60), (55, 90), (70, 110)]:
+            # Place compact stars inside the interior (15%..85% = y:27..153, x:48..272)
+            for sy, sx in [
+                (40, 60), (55, 90), (70, 110), (85, 140), (100, 170),
+                (115, 200), (60, 220), (125, 130), (95, 240), (50, 160),
+            ]:
                 frame_u8[sy - 1 : sy + 2, sx - 1 : sx + 2] = 250
 
             master_path = os.path.join(tmpdir, "master_sky_night.npz")
@@ -484,6 +488,7 @@ class TestSkywatchClient(unittest.TestCase):
                 )
 
             uploaded_files = []
+            posted_meta = []
 
             class StubNetClient:
                 def upload_image(self, file_path, url):
@@ -491,6 +496,7 @@ class TestSkywatchClient(unittest.TestCase):
                     return True
 
                 def post_json(self, url, payload):
+                    posted_meta.append((url, payload))
                     return True
 
             class DummyCfg:
@@ -504,8 +510,12 @@ class TestSkywatchClient(unittest.TestCase):
                     "nightDeflat": {
                         "enabled": True,
                         "masterFile": master_path,
+                        "maxSunElevation": -12.0,
                         "blendStartSunAlt": -10.0,
                         "blendFullSunAlt": -14.0,
+                        "minDarkFraction": 0.56,
+                        "maxMedianLuma": 15.0,
+                        "minSharpStars": 200,
                     },
                 }
 
@@ -518,14 +528,57 @@ class TestSkywatchClient(unittest.TestCase):
             res = proc.process(raw_path, test_mode=False)
             self.assertFalse(res["retake"])
             self.assertTrue(res["uploaded"])
-            self.assertEqual(len(uploaded_files), 1)
+            self.assertTrue(res["optimisedUploaded"])
+            self.assertIsNotNone(res["optimisedFilename"])
+            # Both normal web image and _opt image uploaded
+            self.assertEqual(len(uploaded_files), 2)
             self.assertEqual(uploaded_files[0][0], res["webFilename"])
+            self.assertEqual(uploaded_files[1][0], res["optimisedFilename"])
+            self.assertTrue(res["optimisedFilename"].endswith("_opt.jpg"))
+            # Metadata references optimisedFilename while primary filename remains normal web image
+            self.assertEqual(posted_meta[0][1]["filename"], "rehash_20261213_203000.jpg")
+            self.assertEqual(posted_meta[0][1]["json"]["optimisedFilename"], "rehash_20261213_203000_opt.jpg")
 
-            # Uploaded web image should be 160x90, dark sky (median < 30), with stars preserved
+            # Normal web image remains un-deflatted bright sky (used for default view & overnight movie)
             web_arr = np.asarray(PIL.Image.open(res["webFilename"]).convert("RGB"))
             self.assertEqual(web_arr.shape, (90, 160, 3))
-            self.assertLess(float(np.median(web_arr)), 30.0)
-            self.assertGreater(int(web_arr[20:, :].max()), 150)
+            self.assertGreater(float(np.median(web_arr)), 100.0)
+
+            # Optimised _opt image is dark starry sky with stars preserved
+            opt_arr = np.asarray(PIL.Image.open(res["optimisedFilename"]).convert("RGB"))
+            self.assertEqual(opt_arr.shape, (90, 160, 3))
+            self.assertLess(float(np.median(opt_arr)), 30.0)
+            self.assertGreater(int(opt_arr[20:, :].max()), 150)
+
+            # Dew/foggy night (moderate brightness no-retake frame, patchy haze, zero sharp stars) skips _opt upload
+            dew_u8 = master_u8.copy()
+            dew_u8[25:155, 40:280] = np.clip(dew_u8[25:155, 40:280].astype(np.int32) + 25, 0, 255).astype(np.uint8)
+            dew_raw = os.path.join(raw_dir, "rehash_20261213_220000.jpg")
+            PIL.Image.fromarray(dew_u8, mode="RGB").save(dew_raw, quality=98)
+            with open(os.path.join(json_dir, "rehash_20261213_220000.json"), "wt", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "timestamp": "20261213_220000",
+                        "filename": "rehash_20261213_220000.jpg",
+                        "ephemeris": {
+                            "night": True,
+                            "sunElevation": -45.0,
+                            "moonElevation": -20.0,
+                            "moonIllumination": 5.0,
+                        },
+                        "exposure": 40.0,
+                        "mode": "night",
+                    },
+                    fh,
+                )
+            uploaded_files.clear()
+            posted_meta.clear()
+            dew_res = proc.process(dew_raw, test_mode=False)
+            self.assertTrue(dew_res["uploaded"])
+            self.assertFalse(dew_res["optimisedUploaded"])
+            self.assertIsNone(dew_res["optimisedFilename"])
+            self.assertEqual(len(uploaded_files), 1)
+            self.assertNotIn("optimisedFilename", posted_meta[0][1]["json"])
 
             # Raw file must remain untouched bright sky
             raw_arr = np.asarray(PIL.Image.open(raw_path).convert("RGB"))

@@ -376,6 +376,59 @@ def night_deflat_array(
     return f.astype(np.uint8)
 
 
+def assess_night_deflat_quality(
+    deflatted_u8: np.ndarray,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Check whether a deflatted night frame has genuinely clear, star-rich sky.
+
+    Rejects dome dew/frost bokeh droplets and overcast haze (which produce bright
+    washed-out interiors with few compact star spikes) so optimised images are only
+    published when conditions truly benefit from star enhancement.
+    """
+    opts = cfg or {}
+    min_dark_frac = float(opts.get("minDarkFraction", 0.56))
+    max_med_luma = float(opts.get("maxMedianLuma", 15.0))
+    min_sharp_stars = float(opts.get("minSharpStars", 800))
+
+    h, w, _ = deflatted_u8.shape
+    y0, y1 = int(h * 0.15), int(h * 0.85)
+    x0, x1 = int(w * 0.15), int(w * 0.85)
+
+    interior_rgb = deflatted_u8[y0:y1, x0:x1]
+    lum = (
+        np.float32(0.2126) * interior_rgb[..., 0]
+        + np.float32(0.7152) * interior_rgb[..., 1]
+        + np.float32(0.0722) * interior_rgb[..., 2]
+    )
+    dark_frac = float(np.mean(lum < np.float32(35.0)))
+    med_luma = float(np.median(lum))
+
+    # Count compact 3x3 local maxima standing sharply above a dark local neighborhood
+    # (wide blurry dew/frost bokeh disks are flat over 3x3 and do not pass)
+    bg3 = _box_blur_3x3(lum[..., None])[..., 0]
+    ih, iw = lum.shape
+    padded = np.pad(lum, ((1, 1), (1, 1)), mode="edge")
+    nb_max = np.full((ih, iw), -1.0, dtype=np.float32)
+    for dy, dx in ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)):
+        np.maximum(nb_max, padded[1 + dy : 1 + dy + ih, 1 + dx : 1 + dx + iw], out=nb_max)
+    is_peak = (lum > nb_max) & ((lum - bg3) > np.float32(22.0)) & (bg3 < np.float32(45.0))
+    sharp_stars = int(np.count_nonzero(is_peak))
+
+    # Scale star count threshold proportionally by frame area (calibrated at 1152x648)
+    area_scale = (float(h) * float(w)) / (1152.0 * 648.0)
+    required_stars = max(1, int(round(min_sharp_stars * area_scale))) if min_sharp_stars > 0 else 0
+
+    ok = (dark_frac >= min_dark_frac) and (med_luma <= max_med_luma) and (sharp_stars >= required_stars)
+    return {
+        "ok": bool(ok),
+        "darkFraction": round(dark_frac, 4),
+        "medianLuma": round(med_luma, 2),
+        "sharpStars": sharp_stars,
+        "requiredStars": required_stars,
+    }
+
+
 def night_deflat_image(
     image: PIL.Image.Image,
     master_lin: np.ndarray,

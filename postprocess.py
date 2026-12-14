@@ -191,58 +191,122 @@ class ImageProcessor:
         corrected = np.clip(np.rint(rgb_arr / self._balance_cache), 0, 255).astype(np.uint8)
         return PIL.Image.fromarray(corrected, mode="RGB")
 
-    def _apply_night_deflat(self, image: PIL.Image.Image, image_data: Any) -> Tuple[PIL.Image.Image, bool]:
+    def _build_optimised_night_image(
+        self,
+        resized_image: PIL.Image.Image,
+        image_data: Any,
+    ) -> Tuple[Optional[PIL.Image.Image], Optional[Dict[str, Any]]]:
+        """Generate an optional star-optimised night image if sky conditions pass quality gating."""
         proc_cfg = getattr(self.config, "processor", {}) or {}
         nd_cfg = proc_cfg.get("nightDeflat") or {}
         if not nd_cfg.get("enabled", False):
-            return image, False
+            return None, None
         if getattr(image_data, "mode", "day") != "night":
-            return image, False
+            return None, None
 
         ephem_data = getattr(image_data, "ephemeris", {}) or {}
         sun_alt = ephem_data.get("sunElevation")
+        max_sun_alt = float(nd_cfg.get("maxSunElevation", -12.0))
+        if sun_alt is not None and float(sun_alt) > max_sun_alt:
+            return None, None
+
         start_alt = float(nd_cfg.get("blendStartSunAlt", -10.0))
         full_alt = float(nd_cfg.get("blendFullSunAlt", -14.0))
         blend = nightdeflat_mod.compute_twilight_blend(sun_alt, start_alt=start_alt, full_alt=full_alt)
         if blend <= 0.0:
-            return image, False
+            return None, None
 
         master_file = nd_cfg.get("masterFile")
         if not master_file or not os.path.isfile(master_file):
             logger.warning("nightDeflat enabled but masterFile missing (%s); skipping", master_file)
-            return image, False
+            return None, None
 
         try:
             mtime = os.path.getmtime(master_file)
-            cache_key = (master_file, mtime, image.size)
+            cache_key = (master_file, mtime, resized_image.size)
             if self._night_master_cache is None or self._night_master_key != cache_key:
-                self._night_master_cache = nightdeflat_mod.load_master_sky(master_file, target_size=image.size)
+                self._night_master_cache = nightdeflat_mod.load_master_sky(master_file, target_size=resized_image.size)
                 self._night_master_key = cache_key
                 logger.info(
                     "Loaded nightDeflat master flat %s (%dx%d)",
                     master_file,
-                    image.width,
-                    image.height,
+                    resized_image.width,
+                    resized_image.height,
                 )
 
             t0 = time.monotonic()
-            out_img = nightdeflat_mod.night_deflat_image(
-                image,
-                self._night_master_cache,
-                cfg=nd_cfg,
-                blend=blend,
-            )
+            src_arr = np.asarray(resized_image.convert("RGB"), dtype=np.uint8)
+            deflatted_arr = nightdeflat_mod.night_deflat_array(src_arr, self._night_master_cache, cfg=nd_cfg)
+            quality = nightdeflat_mod.assess_night_deflat_quality(deflatted_arr, cfg=nd_cfg)
             elapsed_ms = (time.monotonic() - t0) * 1000.0
+
+            if not quality["ok"]:
+                logger.info(
+                    "Skipping optimised image (dark=%.1f%%, med=%.1f, stars=%d/%d) in %.0fms",
+                    quality["darkFraction"] * 100.0,
+                    quality["medianLuma"],
+                    quality["sharpStars"],
+                    quality["requiredStars"],
+                    elapsed_ms,
+                )
+                return None, quality
+
+            if blend < 1.0:
+                w = np.float32(blend)
+                mixed = np.clip(
+                    np.rint(src_arr.astype(np.float32) * (np.float32(1.0) - w) + deflatted_arr.astype(np.float32) * w),
+                    0,
+                    255,
+                ).astype(np.uint8)
+                out_img = PIL.Image.fromarray(mixed, mode="RGB")
+            else:
+                out_img = PIL.Image.fromarray(deflatted_arr, mode="RGB")
+
             logger.info(
-                "Applied nightDeflat (sun=%.1f deg, blend=%.2f) in %.0fms",
+                "Generated optimised night image (sun=%.1f deg, blend=%.2f, dark=%.1f%%, med=%.1f, stars=%d) in %.0fms",
                 float(sun_alt) if sun_alt is not None else -90.0,
                 blend,
+                quality["darkFraction"] * 100.0,
+                quality["medianLuma"],
+                quality["sharpStars"],
                 elapsed_ms,
             )
-            return out_img, True
+            return out_img, quality
         except Exception as exc:
-            logger.warning("nightDeflat failed; falling back to original image: %s", exc)
-            return image, False
+            logger.warning("nightDeflat failed; skipping optimised image: %s", exc)
+            return None, None
+
+    def _finalize_and_save_web_image(
+        self,
+        resized_image: PIL.Image.Image,
+        transforms: Dict[str, Any],
+        image_data: Any,
+        dest_filename: str,
+        update_metadata: bool = False,
+    ) -> None:
+        out_img = resized_image
+        if "rotate" in transforms:
+            out_img = out_img.rotate(transforms["rotate"])
+
+        if getattr(self.config, "bandwidthlimited", 0) == 1 and out_img.width > 1014:
+            scale = 1014.0 / out_img.width
+            out_img = out_img.resize(
+                (1014, max(1, int(out_img.height * scale))),
+                PIL.Image.Resampling.LANCZOS,
+            )
+            if update_metadata:
+                image_data.setProperty("resized", True)
+                image_data.setProperty("width", out_img.width)
+                image_data.setProperty("height", out_img.height)
+                image_data.save()
+
+        out_img = render_text(out_img, image_data)
+        tmp_filename = f"{dest_filename}.tmp"
+        if dest_filename.lower().endswith(".png"):
+            out_img.save(tmp_filename, format="PNG")
+        else:
+            out_img.save(tmp_filename, format="JPEG", quality=88, optimize=True)
+        os.replace(tmp_filename, dest_filename)
 
     def _resolve_upload_urls(self) -> Tuple[str, str]:
         proc_cfg = getattr(self.config, "processor", {}) or {}
@@ -346,51 +410,53 @@ class ImageProcessor:
             processed_filename = os.path.join(proc_cfg["processedpath"], os.path.basename(raw_filename))
             processed.save(processed_filename)
 
-        # Apply web transforms to the processed image (resize -> nightDeflat -> rotate -> label)
-        # Resizing before nightDeflat matches web resolution (4x faster, 2x lower shot noise)
-        # and keeps the image in raw sensor orientation aligned with master_sky_night.npz.
-        web_image = processed
+        # Always generate the normal web image first (default web view & overnight timelapse movie).
+        # Resize before optional nightDeflat so deflat runs at web resolution in raw sensor orientation.
+        resized_base = processed
         transforms = proc_cfg.get("web") or cam_cfg.get("transformations") or {}
         if "resize" in transforms:
             factor = float(transforms["resize"])
-            new_size = (max(1, int(web_image.width * factor)), max(1, int(web_image.height * factor)))
-            web_image = web_image.resize(new_size, PIL.Image.Resampling.LANCZOS)
-
-        web_image, night_deflatted = self._apply_night_deflat(web_image, image_data)
-        if night_deflatted:
-            image_data.setProperty("nightDeflat", True)
-            image_data.save()
-
-        if "rotate" in transforms:
-            web_image = web_image.rotate(transforms["rotate"])
-
-        if getattr(self.config, "bandwidthlimited", 0) == 1 and web_image.width > 1014:
-            scale = 1014.0 / web_image.width
-            web_image = web_image.resize(
-                (1014, max(1, int(web_image.height * scale))),
-                PIL.Image.Resampling.LANCZOS,
-            )
-            image_data.setProperty("resized", True)
-            image_data.setProperty("width", web_image.width)
-            image_data.setProperty("height", web_image.height)
-            image_data.save()
-
-        web_image = render_text(web_image, image_data)
+            new_size = (max(1, int(resized_base.width * factor)), max(1, int(resized_base.height * factor)))
+            resized_base = resized_base.resize(new_size, PIL.Image.Resampling.LANCZOS)
 
         web_path = proc_cfg.get("webPath", os.path.dirname(raw_filename))
         os.makedirs(web_path, exist_ok=True)
         web_filename = os.path.join(web_path, os.path.basename(raw_filename))
-        web_tmp = f"{web_filename}.tmp"
-        if web_filename.lower().endswith(".png"):
-            web_image.save(web_tmp, format="PNG")
-        else:
-            web_image.save(web_tmp, format="JPEG", quality=88, optimize=True)
-        os.replace(web_tmp, web_filename)
+        self._finalize_and_save_web_image(resized_base, transforms, image_data, web_filename, update_metadata=True)
+
+        # Optionally generate a separate star-optimised variant (<stem>_opt.<ext>) when sky conditions allow
+        opt_image, nd_quality = self._build_optimised_night_image(resized_base, image_data)
+        if nd_quality is not None:
+            image_data.setProperty("nightDeflatQuality", nd_quality)
+
+        opt_filename: Optional[str] = None
+        if opt_image is not None:
+            stem, raw_ext = os.path.splitext(os.path.basename(raw_filename))
+            opt_filename = os.path.join(web_path, f"{stem}_opt{raw_ext}")
+            self._finalize_and_save_web_image(opt_image, transforms, image_data, opt_filename, update_metadata=False)
+            if test_mode:
+                image_data.setProperty("nightDeflat", True)
+                image_data.setProperty("optimisedFilename", os.path.basename(opt_filename))
+        elif nd_quality is not None:
+            image_data.setProperty("nightDeflat", False)
+        image_data.save()
 
         uploaded = False
+        opt_uploaded = False
         if not test_mode and self.net_client is not None:
             self.drain_queued_images()
             upload_url, meta_url = self._resolve_upload_urls()
+
+            img_ok = self.net_client.upload_image(web_filename, upload_url)
+            if img_ok and opt_filename is not None:
+                opt_uploaded = self.net_client.upload_image(opt_filename, upload_url)
+                if opt_uploaded:
+                    image_data.setProperty("nightDeflat", True)
+                    image_data.setProperty("optimisedFilename", os.path.basename(opt_filename))
+                    image_data.save()
+                else:
+                    logger.warning("Failed to upload optimised image %s; publishing normal frame only", opt_filename)
+
             tmstp = str(image_data._json.get("timestamp", ""))
             if len(tmstp) >= 15 and "_" in tmstp:
                 reformatted_ts = f"{tmstp[0:4]}-{tmstp[4:6]}-{tmstp[6:8]} {tmstp[9:11]}:{tmstp[11:13]}:{tmstp[13:15]}"
@@ -404,7 +470,6 @@ class ImageProcessor:
                 "json": image_data._json,
             }
 
-            img_ok = self.net_client.upload_image(web_filename, upload_url)
             meta_ok = False
             if img_ok:
                 meta_ok = self.net_client.post_json(meta_url, meta_payload)
@@ -423,7 +488,9 @@ class ImageProcessor:
         return {
             "retake": False,
             "webFilename": web_filename,
+            "optimisedFilename": opt_filename,
             "uploaded": uploaded,
+            "optimisedUploaded": opt_uploaded,
             "suggestedTexp": self._suggested_texp,
         }
 
