@@ -485,6 +485,23 @@ class TestSkywatchClient(unittest.TestCase):
             with open(led_file, "rt", encoding="utf-8") as fh:
                 self.assertEqual(fh.read().strip(), "off")
 
+    def test_systemd_journal_handler_supports_debian13_journalhandler(self):
+        import logging
+        import types
+        import ledStatus
+
+        class DummyJournalHandler(logging.Handler):
+            def emit(self, record):
+                pass
+
+        fake_journal = types.SimpleNamespace(JournalHandler=DummyJournalHandler)
+        fake_systemd = types.SimpleNamespace(journal=fake_journal)
+        with patch.dict(sys.modules, {"systemd": fake_systemd, "systemd.journal": fake_journal}):
+            svc_log = service.configure_logging(as_service=True, debug=False)
+            self.assertTrue(any(isinstance(h, DummyJournalHandler) for h in svc_log.handlers))
+            led_log = ledStatus.setup_logger(as_service=True)
+            self.assertTrue(any(isinstance(h, DummyJournalHandler) for h in led_log.handlers))
+
     def test_night_deflat_pipeline_blends_twilight_and_uploads_optimized_web_image(self):
         import nightdeflat
 

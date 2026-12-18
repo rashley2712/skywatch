@@ -24,9 +24,11 @@ def setup_logger(as_service: bool) -> logging.Logger:
         try:
             from systemd import journal  # type: ignore
 
-            log.addHandler(journal.JournaldLogHandler())
-            return log
-        except ImportError:
+            handler_cls = getattr(journal, "JournalHandler", None) or getattr(journal, "JournaldLogHandler", None)
+            if handler_cls is not None:
+                log.addHandler(handler_cls())
+                return log
+        except (ImportError, AttributeError):
             pass
     handler = logging.StreamHandler(sys.stdout)
     handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))

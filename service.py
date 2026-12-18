@@ -57,9 +57,11 @@ def configure_logging(as_service: bool, debug: bool) -> logging.Logger:
         try:
             from systemd import journal  # type: ignore
 
-            root.addHandler(journal.JournaldLogHandler())
-            return root
-        except ImportError:
+            handler_cls = getattr(journal, "JournalHandler", None) or getattr(journal, "JournaldLogHandler", None)
+            if handler_cls is not None:
+                root.addHandler(handler_cls())
+                return root
+        except (ImportError, AttributeError):
             pass
 
     handler = logging.StreamHandler(sys.stdout)
