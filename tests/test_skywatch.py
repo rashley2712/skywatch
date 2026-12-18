@@ -405,6 +405,58 @@ class TestSkywatchClient(unittest.TestCase):
             self.assertEqual(take_mock.call_count, 5)
             self.assertEqual(mock_proc.process.call_count, 5)
 
+    def test_camera_omits_autofocus_flags_on_manual_focus_imx477(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            imx477_cfg_path = os.path.join(tmpdir, "imx477.cfg")
+            with open(imx477_cfg_path, "wt", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "installPath": CLIENT_DIR,
+                        "camera": {
+                            "name": "camera",
+                            "type": "imx477",
+                            "cadence": 360,
+                            "outputpath": tmpdir,
+                            "width": 2028,
+                            "height": 1520,
+                            "nightparameters": {"awbgains": "1.8,1.5", "gain": 6},
+                        },
+                    },
+                    fh,
+                )
+            cfg_477 = config_mod.config(imx477_cfg_path)
+            cfg_477.load()
+            mock_proc = MagicMock()
+            mock_proc.get_suggested_texp.return_value = 2.0
+            cam_477 = camera.camera(cfg_477, CLIENT_DIR, imx477_cfg_path, processor=mock_proc)
+            cmd_477, _ = cam_477._build_camera_command({"night": True}, "/tmp/out.jpg")
+            self.assertNotIn("--autofocus-mode", cmd_477)
+            self.assertNotIn("--lens-position", cmd_477)
+
+            # Motorized IMX708 continues receiving manual lens position default
+            imx708_cfg_path = os.path.join(tmpdir, "imx708.cfg")
+            with open(imx708_cfg_path, "wt", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "installPath": CLIENT_DIR,
+                        "camera": {
+                            "name": "camera",
+                            "type": "imx708_wide_noir",
+                            "cadence": 360,
+                            "outputpath": tmpdir,
+                            "width": 2304,
+                            "height": 1296,
+                        },
+                    },
+                    fh,
+                )
+            cfg_708 = config_mod.config(imx708_cfg_path)
+            cfg_708.load()
+            cam_708 = camera.camera(cfg_708, CLIENT_DIR, imx708_cfg_path, processor=mock_proc)
+            cmd_708, _ = cam_708._build_camera_command({"night": True}, "/tmp/out.jpg")
+            self.assertIn("--autofocus-mode", cmd_708)
+            self.assertIn("--lens-position", cmd_708)
+
     def test_service_clean_shutdown_stops_all_workers(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             cfg_path = os.path.join(tmpdir, "svc.cfg")

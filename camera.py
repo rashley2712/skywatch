@@ -101,7 +101,9 @@ class camera:
             night_params = cam_cfg.get("nightparameters", {})
             gain = float(night_params.get("gain", 4.0))
             awbgains = str(night_params.get("awbgains", "1,1"))
-            lens_pos = str(night_params.get("lens_position", "6.0"))
+            cam_type = str(cam_cfg.get("type", "")).lower()
+            default_lens_pos = None if "imx477" in cam_type else "6.0"
+            raw_lens_pos = night_params.get("lens_position", default_lens_pos)
 
             cmd.extend(
                 [
@@ -112,12 +114,17 @@ class camera:
                     "--awbgains",
                     awbgains,
                     "--immediate",
-                    "--autofocus-mode",
-                    "manual",
-                    "--lens-position",
-                    lens_pos,
                 ]
             )
+            if raw_lens_pos is not None and str(raw_lens_pos).strip() != "":
+                cmd.extend(
+                    [
+                        "--autofocus-mode",
+                        "manual",
+                        "--lens-position",
+                        str(raw_lens_pos),
+                    ]
+                )
             self.logData["exposure"] = texp
             timeout_sec = max(60.0, texp + 60.0)
         else:
