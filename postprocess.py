@@ -55,6 +55,36 @@ def extract_exif_exposure(image: PIL.Image.Image) -> Optional[float]:
     return None
 
 
+def compute_sky_exposure_median(image: PIL.Image.Image, moon_elevation: float = -90.0) -> Tuple[float, float, int, int]:
+    """Measure interior sky luminance median while avoiding localized lunar glare throttling.
+
+    Uses the central 50%x50% sky interior. When the Moon is above the horizon, evaluates the
+    mean of the 2 darkest quadrants so a high-elevation Moon never throttles star exposure,
+    while overcast clouds or twilight brighten all 4 quadrants and still step exposure down.
+    """
+    width, height = image.size
+    x0, x1 = int(width * 0.25), int(width * 0.75)
+    y0, y1 = int(height * 0.25), int(height * 0.75)
+    if x1 <= x0 or y1 <= y0:
+        x0, y0, x1, y1 = 0, 0, max(1, width), max(1, height)
+    arr = np.asarray(image.crop((x0, y0, x1, y1)).convert("L"), dtype=np.uint8)
+    mean_val = float(np.mean(arr))
+    min_val = int(arr.min())
+    max_val = int(arr.max())
+    mh, mw = arr.shape[0] // 2, arr.shape[1] // 2
+    if float(moon_elevation) > 0.0 and mh >= 4 and mw >= 4:
+        q_meds = sorted(
+            [
+                float(np.median(arr[:mh, :mw])),
+                float(np.median(arr[:mh, mw:])),
+                float(np.median(arr[mh:, :mw])),
+                float(np.median(arr[mh:, mw:])),
+            ]
+        )
+        return 0.5 * (q_meds[0] + q_meds[1]), mean_val, min_val, max_val
+    return float(np.median(arr)), mean_val, min_val, max_val
+
+
 def compute_night_exposure(exp_time: float, median: float) -> Tuple[float, bool]:
     base_exp = max(MIN_EXPOSURE_SECONDS, float(exp_time)) if exp_time > 0 else 1.0
     new_exp = base_exp
@@ -195,6 +225,7 @@ class ImageProcessor:
         self,
         resized_image: PIL.Image.Image,
         image_data: Any,
+        resized_short_image: Optional[PIL.Image.Image] = None,
     ) -> Tuple[Optional[PIL.Image.Image], Optional[Dict[str, Any]]]:
         """Generate an optional star-optimised night image if sky conditions pass quality gating."""
         proc_cfg = getattr(self.config, "processor", {}) or {}
@@ -236,8 +267,19 @@ class ImageProcessor:
 
             t0 = time.monotonic()
             src_arr = np.asarray(resized_image.convert("RGB"), dtype=np.uint8)
-            deflatted_arr = nightdeflat_mod.night_deflat_array(src_arr, self._night_master_cache, cfg=nd_cfg)
+            short_arr = (
+                np.asarray(resized_short_image.convert("RGB"), dtype=np.uint8)
+                if resized_short_image is not None
+                else None
+            )
+            deflatted_arr = nightdeflat_mod.night_deflat_array(
+                src_arr,
+                self._night_master_cache,
+                cfg=nd_cfg,
+                short_arr_u8=short_arr,
+            )
             quality = nightdeflat_mod.assess_night_deflat_quality(deflatted_arr, cfg=nd_cfg)
+            quality["moonShortMerged"] = bool(short_arr is not None)
             elapsed_ms = (time.monotonic() - t0) * 1000.0
 
             if not quality["ok"]:
@@ -381,20 +423,16 @@ class ImageProcessor:
 
         retake_now = False
         if getattr(image_data, "mode", "day") == "night":
-            left = int(width / 2 - width / 8)
-            right = int(width / 2 + width / 8)
-            upper = int(height / 2 - height / 8)
-            lower = int(height / 2 + height / 8)
-            cropped = image.crop((left, upper, right, lower)).convert("L")
-            arr = np.asarray(cropped, dtype=np.uint8)
-            median_val = float(np.median(arr))
-            mean_val = float(np.mean(arr))
+            ephem_meta = getattr(image_data, "ephemeris", {}) or {}
+            moon_el = float(ephem_meta.get("moonElevation", -90.0))
+            median_val, mean_val, min_val, max_val = compute_sky_exposure_median(image, moon_elevation=moon_el)
             logger.info(
-                "Night stats: median=%.1f mean=%.1f min=%d max=%d",
+                "Night stats: median=%.1f mean=%.1f min=%d max=%d (moon=%.1f deg)",
                 median_val,
                 mean_val,
-                int(arr.min()),
-                int(arr.max()),
+                min_val,
+                max_val,
+                moon_el,
             )
             new_exp, retake_now = compute_night_exposure(exp_time, median_val)
             self.set_suggested_texp(new_exp)
@@ -424,8 +462,28 @@ class ImageProcessor:
         web_filename = os.path.join(web_path, os.path.basename(raw_filename))
         self._finalize_and_save_web_image(resized_base, transforms, image_data, web_filename, update_metadata=True)
 
+        # Load optional companion short Moon-disk exposure (<stem>_short.<ext>) if captured
+        resized_short: Optional[PIL.Image.Image] = None
+        raw_dir = os.path.dirname(os.path.abspath(raw_filename))
+        stem, raw_ext = os.path.splitext(os.path.basename(raw_filename))
+        short_name = getattr(image_data, "shortFilename", None) or f"{stem}_short{raw_ext}"
+        short_path = short_name if os.path.isabs(str(short_name)) else os.path.join(raw_dir, str(short_name))
+        if os.path.isfile(short_path):
+            try:
+                with PIL.Image.open(short_path) as opened_short:
+                    resized_short = opened_short.copy()
+                if resized_short.size != resized_base.size:
+                    resized_short = resized_short.resize(resized_base.size, PIL.Image.Resampling.LANCZOS)
+            except Exception as exc:
+                logger.warning("Failed to load companion short exposure %s: %s", short_path, exc)
+                resized_short = None
+
         # Optionally generate a separate star-optimised variant (<stem>_opt.<ext>) when sky conditions allow
-        opt_image, nd_quality = self._build_optimised_night_image(resized_base, image_data)
+        opt_image, nd_quality = self._build_optimised_night_image(
+            resized_base,
+            image_data,
+            resized_short_image=resized_short,
+        )
         if nd_quality is not None:
             image_data.setProperty("nightDeflatQuality", nd_quality)
 
@@ -499,6 +557,9 @@ def find_latest_image(camera_path: str) -> str:
     candidates = []
     for ext in ("jpg", "jpeg", "png"):
         for path in glob.glob(os.path.join(camera_path, f"*.{ext}")):
+            stem = os.path.splitext(os.path.basename(path))[0]
+            if stem.endswith("_short"):
+                continue
             candidates.append((os.path.getmtime(path), path))
     if not candidates:
         raise FileNotFoundError(f"No image files found in {camera_path}")

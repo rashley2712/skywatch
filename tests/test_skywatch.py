@@ -712,6 +712,190 @@ class TestSkywatchClient(unittest.TestCase):
             self.assertEqual(sat_exp, 5.0)
             self.assertTrue(sat_retake)
 
+    def test_moon_short_exposure_and_hdr_composite(self):
+        import nightdeflat
+
+        # 1. Short Moon exposure calculator respects sun/moon elevation, illumination, and airmass extinction
+        self.assertIsNone(
+            nightdeflat.compute_moon_short_exposure(
+                {"night": False, "sunElevation": 5.0, "moonElevation": 50.0, "moonIllumination": 85.0}
+            )
+        )
+        self.assertIsNone(
+            nightdeflat.compute_moon_short_exposure(
+                {"night": True, "sunElevation": -8.0, "moonElevation": 50.0, "moonIllumination": 85.0}
+            )
+        )
+        self.assertIsNone(
+            nightdeflat.compute_moon_short_exposure(
+                {"night": True, "sunElevation": -45.0, "moonElevation": 1.0, "moonIllumination": 85.0}
+            )
+        )
+        self.assertIsNone(
+            nightdeflat.compute_moon_short_exposure(
+                {"night": True, "sunElevation": -45.0, "moonElevation": 50.0, "moonIllumination": 85.0},
+                cfg={"doubleExposure": False},
+            )
+        )
+        texp_high = nightdeflat.compute_moon_short_exposure(
+            {"night": True, "sunElevation": -45.0, "moonElevation": 65.0, "moonIllumination": 86.0}
+        )
+        texp_low = nightdeflat.compute_moon_short_exposure(
+            {"night": True, "sunElevation": -45.0, "moonElevation": 8.0, "moonIllumination": 86.0}
+        )
+        self.assertIsNotNone(texp_high)
+        self.assertIsNotNone(texp_low)
+        self.assertTrue(0.0005 <= texp_high <= 0.005)
+        self.assertGreater(texp_low, texp_high)
+
+        # 2. Moon-aware 4-quadrant sky exposure metering ignores single-quadrant Moon glare
+        sky_u8 = np.full((200, 320, 3), 72, dtype=np.uint8)
+        sky_u8[55:95, 90:150] = 250  # bright Moon in top-left interior quadrant
+        moon_img = PIL.Image.fromarray(sky_u8, mode="RGB")
+        med_moon, _, _, _ = postprocess.compute_sky_exposure_median(moon_img, moon_elevation=65.0)
+        self.assertAlmostEqual(med_moon, 72.0, delta=2.0)
+
+        overcast_img = PIL.Image.fromarray(np.full((200, 320, 3), 215, dtype=np.uint8), mode="RGB")
+        med_cloud, _, _, _ = postprocess.compute_sky_exposure_median(overcast_img, moon_elevation=65.0)
+        self.assertAlmostEqual(med_cloud, 215.0, delta=2.0)
+
+        # 3. End-to-end camera short-exposure clip-guard + HDR Moon merge in postprocess
+        with tempfile.TemporaryDirectory() as tmpdir:
+            raw_dir = os.path.join(tmpdir, "raw")
+            json_dir = os.path.join(tmpdir, "json")
+            web_dir = os.path.join(tmpdir, "web")
+            os.makedirs(raw_dir)
+            os.makedirs(json_dir)
+            os.makedirs(web_dir)
+
+            h, w = 216, 384
+            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+            vig = np.clip(1.0 - 0.30 * (((xx - w / 2) / (w / 2)) ** 2 + ((yy - h / 2) / (h / 2)) ** 2), 0.35, 1.0)
+            master_u8 = np.stack(
+                [
+                    np.clip(55.0 * vig, 10, 250),
+                    np.clip(115.0 * vig, 15, 250),
+                    np.clip(150.0 * vig, 20, 250),
+                ],
+                axis=-1,
+            ).astype(np.uint8)
+            # Warm terracotta wall strip along right edge (R >> G > B)
+            master_u8[:, w - 24 :] = np.array([210, 125, 55], dtype=np.uint8)
+            master_lin = nightdeflat.srgb_to_linear_lut(master_u8)
+            master_path = os.path.join(tmpdir, "master.npz")
+            nightdeflat.save_compact_master_sky(master_lin, master_path)
+
+            rng = np.random.default_rng(7)
+            long_u8 = np.clip(master_u8.astype(np.int32) + rng.integers(-2, 3, size=master_u8.shape), 0, 255).astype(
+                np.uint8
+            )
+            # Inject 45 Gaussian-like multi-pixel stars across interior
+            for idx in range(45):
+                sy = 42 + (idx // 9) * 28
+                sx = 65 + (idx % 9) * 28
+                for dy in (-1, 0, 1):
+                    for dx in (-1, 0, 1):
+                        boost = 135 if (dy == 0 and dx == 0) else 65
+                        long_u8[sy + dy, sx + dx] = np.clip(long_u8[sy + dy, sx + dx].astype(np.int32) + boost, 0, 255)
+            # Inject saturated Moon bloom disk + wide scatter halo at (cy=64, cx=112)
+            rr = np.sqrt((yy - 64.0) ** 2 + (xx - 112.0) ** 2)
+            halo_add = (150.0 * np.exp(-0.5 * (rr / 26.0) ** 2)).astype(np.int32)
+            long_u8 = np.clip(long_u8.astype(np.int32) + halo_add[..., None], 0, 255).astype(np.uint8)
+            long_u8[rr <= 11.0] = 255
+
+            long_path = os.path.join(raw_dir, "rehash_20261220_223000.jpg")
+            PIL.Image.fromarray(long_u8, mode="RGB").save(long_path, quality=96)
+
+            class DummyCfg:
+                identity = "rehash"
+                installPath = tmpdir
+                bandwidthlimited = 0
+                camera = {
+                    "name": "camera",
+                    "cadence": 360,
+                    "outputpath": raw_dir,
+                    "JSONpath": json_dir,
+                    "width": w,
+                    "height": h,
+                    "type": "imx477",
+                    "suggestedTexp": 30.0,
+                    "nightparameters": {"awbgains": "1,2", "gain": 7},
+                }
+                processor = {
+                    "webPath": web_dir,
+                    "cameraUploadURL": "https://skywatch.astrofarm.eu/pictureupload",
+                    "web": {"rotate": 180, "resize": 1.0, "label": "sun moon"},
+                    "nightDeflat": {
+                        "enabled": True,
+                        "doubleExposure": True,
+                        "masterFile": master_path,
+                        "minSharpStars": 25,
+                    },
+                }
+
+            cam = camera.camera(DummyCfg(), tmpdir, "dummy.cfg")
+            cam.mode = "night"
+            cam.savedFilename = long_path
+            cam.logData = {
+                "timestamp": "20261220_223000",
+                "mostrecent": long_path,
+                "exposure": 30.0,
+                "ephemeris": {
+                    "night": True,
+                    "sunElevation": -62.0,
+                    "moonElevation": 63.0,
+                    "moonIllumination": 86.0,
+                },
+            }
+
+            short_calls = []
+
+            def fake_run(cmd, **kwargs):
+                out_file = cmd[cmd.index("-o") + 1]
+                short_calls.append(list(cmd))
+                short_img = np.zeros((h, w, 3), dtype=np.uint8)
+                if len(short_calls) == 1:
+                    # First attempt clipped (>=6 saturated pixels) -> triggers clip-guard micro-retake
+                    short_img[60:69, 108:117] = 255
+                else:
+                    # Second attempt unsaturated compact ~5px lunar disk
+                    disk = np.clip(210.0 * np.exp(-0.5 * (rr / 2.2) ** 2), 0, 215).astype(np.uint8)
+                    short_img[..., 0] = (disk * 0.6).astype(np.uint8)
+                    short_img[..., 1] = (disk * 0.85).astype(np.uint8)
+                    short_img[..., 2] = disk
+                PIL.Image.fromarray(short_img, mode="RGB").save(out_file, quality=96)
+                res = MagicMock()
+                res.returncode = 0
+                return res
+
+            with patch("camera.subprocess.run", side_effect=fake_run):
+                short_file = cam.takeShortMoonImage(cam.logData["ephemeris"], long_path)
+
+            self.assertIsNotNone(short_file)
+            self.assertTrue(short_file.endswith("_short.jpg"))
+            self.assertEqual(len(short_calls), 2)
+            json_file = cam.writeMetadata()
+            with open(json_file, "rt", encoding="utf-8") as fh:
+                saved_meta = json.load(fh)
+            self.assertEqual(saved_meta["shortFilename"], "rehash_20261220_223000_short.jpg")
+
+            # find_latest_image must skip *_short.jpg even if *_short.jpg has newer mtime
+            os.utime(short_file, (time.time() + 10.0, time.time() + 10.0))
+            self.assertEqual(postprocess.find_latest_image(raw_dir), long_path)
+
+            proc = postprocess.ImageProcessor(DummyCfg(), state_path=os.path.join(tmpdir, "state.json"))
+            res = proc.process(long_path, test_mode=True)
+            self.assertIsNotNone(res["optimisedFilename"])
+            with open(json_file, "rt", encoding="utf-8") as fh:
+                post_meta = json.load(fh)
+            self.assertTrue(post_meta["nightDeflatQuality"]["moonShortMerged"])
+
+            # Verify warm right-hand wall was masked dark and saturated 11px bloom disk was replaced by compact HDR Moon
+            opt_unrot = np.asarray(PIL.Image.open(res["optimisedFilename"]).rotate(180).convert("RGB"))
+            self.assertLess(float(np.mean(opt_unrot[40:180, w - 12 :])), 12.0)
+            bloom_ring = opt_unrot[(rr >= 7.0) & (rr <= 11.0)]
+            self.assertLess(float(np.mean(bloom_ring)), 90.0)
+
 
 if __name__ == "__main__":
     unittest.main()

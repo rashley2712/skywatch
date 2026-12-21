@@ -15,8 +15,10 @@ import time
 import config as config_mod
 import ephemeris as ephemeris_mod
 import imagedata as imagedata_mod
+import nightdeflat as nightdeflat_mod
+import PIL.Image
 from netclient import NetClient, OfflineQueue, default_queue_db_path, load_api_token
-from postprocess import ImageProcessor
+from postprocess import ImageProcessor, compute_night_exposure, compute_sky_exposure_median
 
 logger = logging.getLogger("skywatch.camera")
 
@@ -141,10 +143,113 @@ class camera:
 
         return cmd, timeout_sec
 
+    def _build_short_moon_command(self, short_texp, filename):
+        cam_cfg = self.config.camera
+        proc_cfg = getattr(self.config, "processor", {}) or {}
+        nd_cfg = proc_cfg.get("nightDeflat") or {}
+        binary = resolve_camera_binary(cam_cfg)
+        night_params = cam_cfg.get("nightparameters", {})
+        short_gain = float(nd_cfg.get("shortGain", 1.0))
+        awbgains = str(night_params.get("awbgains", "1,1"))
+        cam_type = str(cam_cfg.get("type", "")).lower()
+        default_lens_pos = None if "imx477" in cam_type else "6.0"
+        raw_lens_pos = night_params.get("lens_position", default_lens_pos)
+
+        cmd = [
+            binary,
+            "-o",
+            filename,
+            "--shutter",
+            str(max(100, int(round(float(short_texp) * 1_000_000)))),
+            "--gain",
+            f"{short_gain:.2f}",
+            "--awbgains",
+            awbgains,
+            "--immediate",
+        ]
+        if raw_lens_pos is not None and str(raw_lens_pos).strip() != "":
+            cmd.extend(["--autofocus-mode", "manual", "--lens-position", str(raw_lens_pos)])
+        cmd.append("--nopreview")
+        if self.width > 0 and self.height > 0:
+            cmd.extend(["--width", str(self.width), "--height", str(self.height)])
+        return cmd, 30.0
+
+    def _will_long_frame_retake(self, raw_filename, sun_moon):
+        try:
+            with PIL.Image.open(raw_filename) as im:
+                moon_el = float((sun_moon or {}).get("moonElevation", -90.0))
+                med, _, _, _ = compute_sky_exposure_median(im, moon_elevation=moon_el)
+            _, retake = compute_night_exposure(float(self.logData.get("exposure", 1.0)), med)
+            return bool(retake)
+        except Exception:
+            return False
+
+    def _is_short_moon_clipped(self, short_filename):
+        try:
+            with PIL.Image.open(short_filename) as im:
+                thumb = im.convert("L")
+                thumb.thumbnail((576, 324))
+                w, h = thumb.size
+                crop = thumb.crop((int(w * 0.1), int(h * 0.1), int(w * 0.9), int(h * 0.9)))
+                hist = crop.histogram()
+                clipped_px = sum(hist[248:256])
+                return clipped_px >= 6
+        except Exception:
+            return False
+
+    def takeShortMoonImage(self, sun_moon, long_filename):
+        proc_cfg = getattr(self.config, "processor", {}) or {}
+        nd_cfg = proc_cfg.get("nightDeflat") or {}
+        short_texp = nightdeflat_mod.compute_moon_short_exposure(sun_moon, cfg=nd_cfg)
+        if short_texp is None:
+            return None
+        if self._will_long_frame_retake(long_filename, sun_moon):
+            return None
+
+        stem, ext = os.path.splitext(long_filename)
+        short_filename = f"{stem}_short{ext}"
+        min_sec = float(nd_cfg.get("shortMinExposureSec", 0.0002))
+
+        for attempt in range(2):
+            cmd, timeout_sec = self._build_short_moon_command(short_texp, short_filename)
+            switch_act_led(False)
+            try:
+                logger.info(
+                    "Capturing short Moon frame %s (%.3fms): %s",
+                    os.path.basename(short_filename),
+                    short_texp * 1000.0,
+                    " ".join(cmd),
+                )
+                result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec, check=False)
+                if result.returncode != 0 or not os.path.isfile(short_filename) or os.path.getsize(short_filename) == 0:
+                    logger.warning(
+                        "Short Moon capture failed (rc=%d): %s",
+                        result.returncode,
+                        (result.stderr or result.stdout or "").strip()[:300],
+                    )
+                    return None
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                logger.warning("Short Moon capture error: %s", exc)
+                return None
+            finally:
+                switch_act_led(True)
+
+            if attempt == 0 and short_texp > min_sec * 1.5 and self._is_short_moon_clipped(short_filename):
+                short_texp = round(max(min_sec, short_texp * 0.28), 6)
+                logger.info("Short Moon peak clipped; retrying once at %.3fms", short_texp * 1000.0)
+                continue
+            break
+
+        self.logData["shortFilename"] = os.path.basename(short_filename)
+        self.logData["shortExposure"] = round(float(short_texp), 6)
+        return short_filename
+
     def takeImage(self, sun_moon, filename="default"):
         now = datetime.datetime.now(datetime.timezone.utc)
         time_string = now.strftime("%Y%m%d_%H%M%S")
         self.logData["timestamp"] = time_string
+        self.logData.pop("shortFilename", None)
+        self.logData.pop("shortExposure", None)
 
         os.makedirs(self.outputpath, exist_ok=True)
         if filename == "default":
@@ -200,6 +305,9 @@ class camera:
         image_data.setProperty("ephemeris", self.logData.get("ephemeris", {}))
         image_data.setProperty("exposure", self.logData["exposure"])
         image_data.setProperty("mode", self.mode)
+        if self.logData.get("shortFilename"):
+            image_data.setProperty("shortFilename", self.logData["shortFilename"])
+            image_data.setProperty("shortExposure", self.logData.get("shortExposure"))
         image_data.save()
         return json_filename
 
@@ -213,6 +321,9 @@ class camera:
             captured = self.takeImage(sun_moon)
             if not captured:
                 return
+
+            if self.mode == "night":
+                self.takeShortMoonImage(sun_moon, self.logData["mostrecent"])
 
             self.writeMetadata()
             result = self.processor.process(self.logData["mostrecent"])

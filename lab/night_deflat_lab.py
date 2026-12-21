@@ -493,8 +493,16 @@ def cmd_sync(args: argparse.Namespace) -> int:
     return 0
 
 
+def _is_short_frame(path: str) -> bool:
+    return os.path.splitext(os.path.basename(path))[0].endswith("_short")
+
+
 def cmd_inspect(args: argparse.Namespace) -> int:
-    paths = sorted(glob.glob(os.path.join(args.raw_dir, "*.jpg")) + glob.glob(os.path.join(args.raw_dir, "*.png")))
+    paths = [
+        p
+        for p in sorted(glob.glob(os.path.join(args.raw_dir, "*.jpg")) + glob.glob(os.path.join(args.raw_dir, "*.png")))
+        if not _is_short_frame(p)
+    ]
     if args.limit > 0:
         paths = paths[-args.limit :]
     if not paths:
@@ -545,9 +553,13 @@ def cmd_build_master(args: argparse.Namespace) -> int:
                 if line and not line.startswith("#"):
                     paths.append(line)
     elif args.raw_dir:
-        all_imgs = sorted(
-            glob.glob(os.path.join(args.raw_dir, "*.jpg")) + glob.glob(os.path.join(args.raw_dir, "*.png"))
-        )
+        all_imgs = [
+            p
+            for p in sorted(
+                glob.glob(os.path.join(args.raw_dir, "*.jpg")) + glob.glob(os.path.join(args.raw_dir, "*.png"))
+            )
+            if not _is_short_frame(p)
+        ]
         for p in all_imgs:
             meta = _load_sidecar(p, args.json_dir)
             if args.night_only and meta.get("mode") != "night":
