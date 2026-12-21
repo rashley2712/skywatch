@@ -825,6 +825,7 @@ def night_deflat_array(
 def assess_night_deflat_quality(
     deflatted_u8: np.ndarray,
     cfg: Optional[Dict[str, Any]] = None,
+    ephemeris: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Check whether a deflatted night frame has genuinely clear, star-rich sky.
 
@@ -891,8 +892,27 @@ def assess_night_deflat_quality(
     )
     sharp_stars = int(np.count_nonzero(is_peak))
 
+    effective_min_stars = min_sharp_stars
+    if min_sharp_stars > 0 and isinstance(ephemeris, dict):
+        raw_moon_alt = ephemeris.get("moonElevation")
+        raw_moon_illum = ephemeris.get("moonIllumination")
+        if raw_moon_alt is not None and raw_moon_illum is not None:
+            try:
+                moon_alt = float(raw_moon_alt)
+                moon_illum = float(raw_moon_illum)
+                alt_w = max(0.0, min(1.0, (moon_alt - 5.0) / 30.0))
+                illum_w = max(0.0, min(1.0, (moon_illum - 25.0) / 60.0))
+                moon_factor = alt_w * illum_w
+                moonlit_min = min(
+                    min_sharp_stars,
+                    float(opts.get("minSharpStarsMoonlit", min(min_sharp_stars, 30.0))),
+                )
+                effective_min_stars = min_sharp_stars + (moonlit_min - min_sharp_stars) * moon_factor
+            except (TypeError, ValueError):
+                pass
+
     area_scale = (float(h) * float(w)) / (1152.0 * 648.0)
-    required_stars = max(1, int(round(min_sharp_stars * area_scale))) if min_sharp_stars > 0 else 0
+    required_stars = max(1, int(round(effective_min_stars * area_scale))) if effective_min_stars > 0 else 0
 
     ok = (dark_frac >= min_dark_frac) and (med_luma <= max_med_luma) and (sharp_stars >= required_stars)
     return {

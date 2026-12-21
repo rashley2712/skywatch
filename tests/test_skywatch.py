@@ -896,6 +896,43 @@ class TestSkywatchClient(unittest.TestCase):
             bloom_ring = opt_unrot[(rr >= 7.0) & (rr <= 11.0)]
             self.assertLess(float(np.mean(bloom_ring)), 90.0)
 
+    def test_night_deflat_quality_moon_aware_star_threshold(self):
+        import nightdeflat
+
+        dark_img = np.full((648, 1152, 3), 9, dtype=np.uint8)
+        cfg = {"minSharpStars": 75, "minSharpStarsMoonlit": 30}
+
+        # No ephemeris, moon below horizon, and thin crescent keep full threshold
+        self.assertEqual(nightdeflat.assess_night_deflat_quality(dark_img, cfg=cfg)["requiredStars"], 75)
+        self.assertEqual(
+            nightdeflat.assess_night_deflat_quality(
+                dark_img, cfg=cfg, ephemeris={"moonElevation": -10.0, "moonIllumination": 92.0}
+            )["requiredStars"],
+            75,
+        )
+        self.assertEqual(
+            nightdeflat.assess_night_deflat_quality(
+                dark_img, cfg=cfg, ephemeris={"moonElevation": 40.0, "moonIllumination": 20.0}
+            )["requiredStars"],
+            75,
+        )
+
+        # Half Moon at 20 deg: alt_w=0.5, illum_w=0.5 -> moon_factor=0.25 -> 75 + (30-75)*0.25 = 63.75 -> 64
+        self.assertEqual(
+            nightdeflat.assess_night_deflat_quality(
+                dark_img, cfg=cfg, ephemeris={"moonElevation": 20.0, "moonIllumination": 55.0}
+            )["requiredStars"],
+            64,
+        )
+
+        # Bright high Moon ramps down to minSharpStarsMoonlit
+        self.assertEqual(
+            nightdeflat.assess_night_deflat_quality(
+                dark_img, cfg=cfg, ephemeris={"moonElevation": 60.0, "moonIllumination": 92.0}
+            )["requiredStars"],
+            30,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -278,7 +278,11 @@ class ImageProcessor:
                 cfg=nd_cfg,
                 short_arr_u8=short_arr,
             )
-            quality = nightdeflat_mod.assess_night_deflat_quality(deflatted_arr, cfg=nd_cfg)
+            quality = nightdeflat_mod.assess_night_deflat_quality(
+                deflatted_arr,
+                cfg=nd_cfg,
+                ephemeris=ephem_data,
+            )
             quality["moonShortMerged"] = bool(short_arr is not None)
             elapsed_ms = (time.monotonic() - t0) * 1000.0
 
@@ -305,12 +309,13 @@ class ImageProcessor:
                 out_img = PIL.Image.fromarray(deflatted_arr, mode="RGB")
 
             logger.info(
-                "Generated optimised night image (sun=%.1f deg, blend=%.2f, dark=%.1f%%, med=%.1f, stars=%d) in %.0fms",
+                "Generated optimised night image (sun=%.1f deg, blend=%.2f, dark=%.1f%%, med=%.1f, stars=%d/%d) in %.0fms",
                 float(sun_alt) if sun_alt is not None else -90.0,
                 blend,
                 quality["darkFraction"] * 100.0,
                 quality["medianLuma"],
                 quality["sharpStars"],
+                quality["requiredStars"],
                 elapsed_ms,
             )
             return out_img, quality
