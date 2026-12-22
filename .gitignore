@@ -141,3 +141,9 @@ local.cfg
 .agents/
 lab_data/
 master_sky_*.npz
+
+# Local photos / camera images
+*.jpg
+*.JPG
+*.jpeg
+*.JPEG
