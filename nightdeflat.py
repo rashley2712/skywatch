@@ -236,19 +236,20 @@ def detect_lunar_core(arr_u8: np.ndarray, sky_mask: np.ndarray) -> Optional[Tupl
     n_sat = int(np.count_nonzero(sat))
     sky_cnt = max(1, int(np.count_nonzero(sub_sky)))
     sat_frac = n_sat / float(sky_cnt)
-    if n_sat < 5 or sat_frac > 0.12:
+    if n_sat < 5 or sat_frac > 0.24:
         return None
     yy, xx = np.nonzero(sat)
     cy = float(np.median(yy))
     cx = float(np.median(xx))
     dists = np.sqrt((yy - cy) ** 2 + (xx - cx) ** 2)
     expected_r = math.sqrt(n_sat / math.pi)
-    if float(np.percentile(dists, 90)) > max(4.5, 2.3 * expected_r):
+    compact_mult = 1.75 if sat_frac > 0.10 else 2.3
+    if float(np.percentile(dists, 90)) > max(4.5, compact_mult * expected_r):
         return None
     scale_y = h / float(gh)
     scale_x = w / float(gw)
     r_core_px = max(8.0, float(np.percentile(dists, 85)) * 0.5 * (scale_x + scale_y))
-    if r_core_px > 0.085 * float(max(w, h)):
+    if r_core_px > 0.22 * float(max(w, h)):
         return None
     return (cy * scale_y, cx * scale_x, r_core_px)
 
@@ -291,7 +292,8 @@ def _subtract_2d_lunar_glare(
     """
     h, w, _ = f.shape
     cy, cx, r_core = core
-    tile = max(16, min(int(round(r_core * 1.0)), max(16, min(h, w) // 5)))
+    r_eff = min(r_core, 0.075 * float(max(w, h)))
+    tile = max(16, min(int(round(r_eff * 0.9)), 72, max(16, min(h, w) // 5)))
     ny = max(5, int(round(h / tile)))
     nx = max(5, int(round(w / tile)))
     ys = np.linspace(0, h - 1, ny, dtype=np.float32)
@@ -299,7 +301,8 @@ def _subtract_2d_lunar_glare(
     yy, xx = np.meshgrid(ys, xs, indexing="ij")
     rr = np.sqrt((yy - np.float32(cy)) ** 2 + (xx - np.float32(cx)) ** 2)
 
-    outer_w = np.exp(-0.5 * (rr / np.float32(5.4 * r_core)) ** 2).astype(np.float32)
+    outer_sigma = min(5.4 * r_core, max(2.2 * r_core, 0.30 * float(max(w, h))))
+    outer_w = np.exp(-0.5 * (rr / np.float32(outer_sigma)) ** 2).astype(np.float32)
     if suppress_inner_bloom:
         w_coarse = np.float32(0.98) * outer_w
     else:
@@ -391,9 +394,20 @@ def extract_short_moon_layer(
         w_r = roi_u8[hot]
         cy = y_lo + float(np.sum(yy_r * w_r) / np.sum(w_r))
         cx = x_lo + float(np.sum(xx_r * w_r) / np.sum(w_r))
-        r_bloom = max(16.0, 0.042 * float(max(w, h)))
+        search_r = int(0.24 * float(max(w, h)))
+        sy0, sy1 = max(0, int(cy) - search_r), min(h, int(cy) + search_r + 1)
+        sx0, sx1 = max(0, int(cx) - search_r), min(w, int(cx) + search_r + 1)
+        sub_min = np.min(long_arr_u8[sy0:sy1:2, sx0:sx1:2], axis=-1)
+        sub_sky = sky_mask[sy0:sy1:2, sx0:sx1:2] > np.float32(0.25)
+        sat_loc = sub_sky & (sub_min >= 225)
+        if int(np.count_nonzero(sat_loc)) >= 12:
+            yy_s, xx_s = np.nonzero(sat_loc)
+            ds = np.sqrt((sy0 + 2.0 * yy_s - cy) ** 2 + (sx0 + 2.0 * xx_s - cx) ** 2)
+            r_bloom = max(16.0, min(0.22 * float(max(w, h)), float(np.percentile(ds, 88))))
+        else:
+            r_bloom = max(16.0, 0.042 * float(max(w, h)))
 
-    pad_r = int(max(64.0, 2.7 * r_bloom))
+    pad_r = int(max(64.0, min(0.35 * float(max(w, h)), max(2.15 * r_bloom, r_bloom + 115.0))))
     ry0, ry1 = max(0, int(cy) - pad_r), min(h, int(cy) + pad_r + 1)
     rx0, rx1 = max(0, int(cx) - pad_r), min(w, int(cx) + pad_r + 1)
 
@@ -406,12 +420,19 @@ def extract_short_moon_layer(
         + np.float32(0.7152) * roi_lin[..., 1]
         + np.float32(0.0722) * roi_lin[..., 2]
     )
-    p_peak = float(np.percentile(roi_lum, 99.9))
+
+    cy_l, cx_l = int(round(cy)) - ry0, int(round(cx)) - rx0
+    rh, rw = roi_lum.shape
+    ky0, ky1 = max(0, cy_l - 28), min(rh, cy_l + 29)
+    kx0, kx1 = max(0, cx_l - 28), min(rw, cx_l + 29)
+    disk_box = roi_lum[ky0:ky1, kx0:kx1]
+    p_peak = float(np.percentile(disk_box, 99.8)) if disk_box.size else float(np.max(roi_lum))
     if p_peak <= 1e-5:
         return None
 
     # Neutralize camera AWB tint (e.g. awbgains=1,2 cyan) on the Moon disk toward warm-silver ivory
-    disk_mask = roi_lum >= np.float32(0.35 * p_peak)
+    disk_mask = np.zeros_like(roi_lum, dtype=bool)
+    disk_mask[ky0:ky1, kx0:kx1] = disk_box >= np.float32(0.35 * p_peak)
     if int(np.count_nonzero(disk_mask)) >= 3:
         ch_meds = np.median(roi_lin[disk_mask], axis=0)
         lum_med = float(np.median(roi_lum[disk_mask]))
@@ -423,45 +444,57 @@ def extract_short_moon_layer(
             + np.float32(0.7152) * roi_lin[..., 1]
             + np.float32(0.0722) * roi_lin[..., 2]
         )
-        p_peak = max(1e-5, float(np.max(roi_lum)))
-
-    norm_rgb = np.clip(roi_lin / np.float32(p_peak * 1.05), np.float32(0.0), np.float32(1.0))
-    disk_srgb = np.power(norm_rgb, np.float32(1.0 / 2.1)) * np.float32(0.97)
+        p_peak = max(1e-5, float(np.max(roi_lum[ky0:ky1, kx0:kx1])))
 
     yy = np.arange(ry0, ry1, dtype=np.float32)[:, None]
     xx = np.arange(rx0, rx1, dtype=np.float32)[None, :]
     rr = np.sqrt((yy - np.float32(cy)) ** 2 + (xx - np.float32(cx)) ** 2)
 
+    norm_rgb = np.clip(roi_lin / np.float32(p_peak * 1.05), np.float32(0.0), np.float32(1.0))
+    disk_srgb = np.power(norm_rgb, np.float32(1.0 / 2.1)) * np.float32(0.97)
+    disk_srgb *= np.exp(-0.5 * (np.maximum(rr - np.float32(16.0), np.float32(0.0)) / np.float32(28.0)) ** 2)[..., None]
+
+    sig_in = max(5.5, min(18.0, 0.20 * r_bloom))
+    sig_out = max(13.0, min(42.0, 0.52 * r_bloom))
     corona = (
-        np.float32(0.22) * np.exp(-0.5 * (rr / np.float32(max(5.5, 0.20 * r_bloom))) ** 2)
-        + np.float32(0.07) * np.exp(-0.5 * (rr / np.float32(max(13.0, 0.52 * r_bloom))) ** 2)
+        np.float32(0.22) * np.exp(-0.5 * (rr / np.float32(sig_in)) ** 2)
+        + np.float32(0.07) * np.exp(-0.5 * (rr / np.float32(sig_out)) ** 2)
     )
     corona_rgb = corona[..., None] * np.array([0.96, 0.98, 1.04], dtype=np.float32)
     roi_sky = sky_mask[ry0:ry1, rx0:rx1]
     moon_roi_rgb = np.clip(np.maximum(disk_srgb, corona_rgb), np.float32(0.0), np.float32(1.0)) * roi_sky[..., None]
 
     # Radial smoothstep + dilated actual long-exposure bloom mask eliminates any oval bloom rim
-    alpha_rad = np.clip((np.float32(1.70 * r_bloom) - rr) / np.float32(max(10.0, 0.65 * r_bloom)), 0.0, 1.0)
+    rad_outer = min(1.70 * r_bloom, r_bloom + 55.0)
+    rad_width = max(10.0, min(0.65 * r_bloom, 45.0))
+    alpha_rad = np.clip((np.float32(rad_outer) - rr) / np.float32(rad_width), 0.0, 1.0)
     alpha_rad = alpha_rad * alpha_rad * (np.float32(3.0) - np.float32(2.0) * alpha_rad)
 
-    long_roi_max = np.max(long_arr_u8[ry0:ry1, rx0:rx1], axis=-1).astype(np.float32)
-    bloom_raw = np.clip((long_roi_max - np.float32(165.0)) / np.float32(55.0), 0.0, 1.0) * (
-        rr <= np.float32(2.45 * r_bloom)
+    long_roi = long_arr_u8[ry0:ry1, rx0:rx1].astype(np.float32)
+    long_roi_lum = (
+        np.float32(0.2126) * long_roi[..., 0]
+        + np.float32(0.7152) * long_roi[..., 1]
+        + np.float32(0.0722) * long_roi[..., 2]
     )
-    rh, rw = bloom_raw.shape
+    bloom_cap = max(2.00 * r_bloom, r_bloom + 100.0)
+    bloom_raw = np.clip((long_roi_lum - np.float32(155.0)) / np.float32(55.0), 0.0, 1.0) * (
+        rr <= np.float32(bloom_cap)
+    )
     if rh >= 12 and rw >= 12:
         sh, sw = max(6, rh // 4), max(6, rw // 4)
         bs = np.asarray(
             PIL.Image.fromarray(bloom_raw, mode="F").resize((sw, sh), PIL.Image.Resampling.BILINEAR),
             dtype=np.float32,
         )
-        p = np.pad(bs, ((1, 1), (1, 1)), mode="edge")
-        bmax = p[1:-1, 1:-1].copy()
-        for dy in (-1, 0, 1):
-            for dx in (-1, 0, 1):
-                if dy or dx:
-                    np.maximum(bmax, p[1 + dy : 1 + dy + sh, 1 + dx : 1 + dx + sw], out=bmax)
-        bmax = _box_blur_3x3(_box_blur_3x3(bmax[..., None]))[..., 0]
+        for _ in range(2):
+            p = np.pad(bs, ((1, 1), (1, 1)), mode="edge")
+            bmax = p[1:-1, 1:-1].copy()
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    if dy or dx:
+                        np.maximum(bmax, p[1 + dy : 1 + dy + sh, 1 + dx : 1 + dx + sw], out=bmax)
+            bs = bmax
+        bmax = _box_blur_3x3(_box_blur_3x3(_box_blur_3x3(bs[..., None])))[..., 0]
         bloom_alpha = np.asarray(
             PIL.Image.fromarray(bmax, mode="F").resize((rw, rh), PIL.Image.Resampling.BILINEAR),
             dtype=np.float32,
@@ -640,7 +673,7 @@ def night_deflat_array(
         yy_idx = np.arange(h, dtype=np.float32)[:, None]
         xx_idx = np.arange(w, dtype=np.float32)[None, :]
         far_from_moon = ((yy_idx - np.float32(cy)) ** 2 + (xx_idx - np.float32(cx)) ** 2) > np.float32(
-            (4.2 * r_core) ** 2
+            (min(4.2 * r_core, max(1.8 * r_core, 0.25 * float(max(w, h))))) ** 2
         )
         if int(np.count_nonzero(valid_sky & far_from_moon)) >= 200:
             poly_valid = valid_sky & far_from_moon
@@ -703,14 +736,16 @@ def night_deflat_array(
     detail_5x5 = lum_raw - smooth_5x5
     bg_noise_ref = smooth_5x5.copy()
     if lunar_halo_lum is not None:
-        bg_noise_ref += np.float32(0.75) * lunar_halo_lum
+        bg_noise_ref += np.float32(0.35) * lunar_halo_lum
     if lunar_core is not None:
         # Suppress 1-pixel linear sensor diffraction streaks shooting directly out of saturated Moon bloom
         cy_m, cx_m, rc_m = lunar_core
         yy_f = np.arange(h, dtype=np.float32)[:, None]
         xx_f = np.arange(w, dtype=np.float32)[None, :]
         rr_sq = (yy_f - np.float32(cy_m)) ** 2 + (xx_f - np.float32(cx_m)) ** 2
-        bg_noise_ref += np.float32(0.18) * np.exp(-0.5 * rr_sq / np.float32(max(64.0, (2.1 * rc_m) ** 2)))
+        bg_noise_ref += np.float32(0.18) * np.exp(
+            -0.5 * rr_sq / np.float32(max(64.0, (min(2.1 * rc_m, max(1.15 * rc_m, 0.14 * float(max(w, h))))) ** 2))
+        )
         del rr_sq
     local_sigma = np.float32(sigma) * np.sqrt(
         np.float32(1.0) + bg_noise_ref / np.float32(max(3.0 * sigma, 0.012))

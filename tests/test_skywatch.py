@@ -933,6 +933,51 @@ class TestSkywatchClient(unittest.TestCase):
             30,
         )
 
+    def test_night_deflat_large_high_moon_bloom_no_ring(self):
+        import nightdeflat
+
+        h, w = 324, 576
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        sky_mask = np.ones((h, w), dtype=np.float32)
+        cy, cx = 76.0, 248.0
+        r_bloom = 0.135 * w  # ~78 px (~13% of sky, mirrors high near-full Moon on wide-field NoIR)
+        rr = np.sqrt((yy - cy) ** 2 + (xx - cx) ** 2)
+
+        master_u8 = np.full((h, w, 3), [50, 105, 165], dtype=np.uint8)
+        master_lin = nightdeflat.srgb_to_linear_lut(master_u8)
+
+        # 1. detect_lunar_core accepts large compact bloom and rejects sprawling overcast slab
+        rng = np.random.default_rng(11)
+        long_u8 = np.clip(
+            master_u8.astype(np.int32) + rng.integers(-2, 3, size=master_u8.shape), 0, 255
+        ).astype(np.uint8)
+        halo_add = (150.0 * np.exp(-0.5 * (rr / (1.35 * r_bloom)) ** 2)).astype(np.int32)
+        long_u8 = np.clip(long_u8.astype(np.int32) + halo_add[..., None], 0, 255).astype(np.uint8)
+        long_u8[rr <= r_bloom] = 255
+
+        detected = nightdeflat.detect_lunar_core(long_u8, sky_mask)
+        self.assertIsNotNone(detected)
+        self.assertAlmostEqual(detected[0], cy, delta=6.0)
+        self.assertAlmostEqual(detected[1], cx, delta=6.0)
+        self.assertGreater(detected[2], 0.10 * w)
+
+        overcast_u8 = np.full((h, w, 3), 240, dtype=np.uint8)
+        self.assertIsNone(nightdeflat.detect_lunar_core(overcast_u8, sky_mask))
+
+        # 2. HDR Moon replacement cleanly removes the large bloom with no bright ring
+        short_u8 = np.zeros((h, w, 3), dtype=np.uint8)
+        disk = np.clip(210.0 * np.exp(-0.5 * (rr / 2.2) ** 2), 0, 215).astype(np.uint8)
+        short_u8[..., 0] = (disk * 0.6).astype(np.uint8)
+        short_u8[..., 1] = (disk * 0.85).astype(np.uint8)
+        short_u8[..., 2] = disk
+
+        out_u8 = nightdeflat.night_deflat_array(long_u8, master_lin, short_arr_u8=short_u8)
+        ring_mask = (rr >= 0.95 * r_bloom) & (rr <= 1.35 * r_bloom)
+        self.assertLess(float(np.mean(out_u8[ring_mask])), 40.0)
+        # Compact Moon center remains bright
+        core_mask = rr <= 3.0
+        self.assertGreater(float(np.max(out_u8[core_mask])), 180.0)
+
 
 if __name__ == "__main__":
     unittest.main()
