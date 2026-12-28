@@ -24,6 +24,8 @@ logger = logging.getLogger("skywatch.camera")
 
 ACT_LED_PATH = "/sys/class/leds/ACT/brightness"
 MAX_RETAKES_PER_CYCLE = 4
+DEFAULT_FAN_PAUSE_MIN_EXPOSURE_SEC = 0.5
+DEFAULT_FAN_PAUSE_SETTLE_SEC = 2.0
 
 
 def switch_act_led(state):
@@ -53,7 +55,7 @@ def resolve_camera_binary(cfg_camera):
 
 
 class camera:
-    def __init__(self, cfg, installPath, configFile, net_client=None, offline_queue=None, processor=None):
+    def __init__(self, cfg, installPath, configFile, net_client=None, offline_queue=None, processor=None, fans=None):
         self.status = "init"
         cam_cfg = cfg.camera
         self.width = int(cam_cfg.get("width", 0))
@@ -67,6 +69,13 @@ class camera:
         self.hostname = getattr(cfg, "identity", socket.gethostname())
         self.config = cfg
         self.max_retakes = max(0, int(cam_cfg.get("maxRetakes", MAX_RETAKES_PER_CYCLE)))
+        self.fans = list(fans) if fans else []
+        self.fan_pause_min_exposure_sec = max(
+            0.0, float(cam_cfg.get("fanPauseMinExposureSec", DEFAULT_FAN_PAUSE_MIN_EXPOSURE_SEC))
+        )
+        self.fan_pause_settle_sec = max(
+            0.0, float(cam_cfg.get("fanPauseSettleSec", DEFAULT_FAN_PAUSE_SETTLE_SEC))
+        )
         self.savedFilename = ""
         self.mode = "day"
         self.ephemeris = None
@@ -91,6 +100,38 @@ class camera:
 
     def attachEphem(self, ephem):
         self.ephemeris = ephem
+
+    def attachFan(self, fan_obj):
+        if fan_obj is not None and fan_obj not in self.fans:
+            self.fans.append(fan_obj)
+
+    def _is_long_exposure(self):
+        return self.mode == "night" and float(self.logData.get("exposure", -1)) >= self.fan_pause_min_exposure_sec
+
+    def _pause_fans_for_exposure(self):
+        exposure = float(self.logData.get("exposure", 0.0))
+        paused_fans = []
+        any_was_running = False
+        for fan_obj in self.fans:
+            try:
+                was_running = bool(fan_obj.pause(reason=f"{exposure:.2f}s exposure"))
+                paused_fans.append(fan_obj)
+                if was_running:
+                    any_was_running = True
+            except Exception as exc:
+                logger.warning("Failed to pause fan '%s': %s", getattr(fan_obj, "name", fan_obj), exc)
+        if any_was_running and self.fan_pause_settle_sec > 0:
+            logger.info("Waiting %.1fs for paused fan(s) to spin down before exposure", self.fan_pause_settle_sec)
+            if self._stop_event.wait(self.fan_pause_settle_sec):
+                return paused_fans, True
+        return paused_fans, False
+
+    def _resume_fans_after_exposure(self, paused_fans):
+        for fan_obj in paused_fans:
+            try:
+                fan_obj.resume(reason="exposure complete")
+            except Exception as exc:
+                logger.warning("Failed to resume fan '%s': %s", getattr(fan_obj, "name", fan_obj), exc)
 
     def _build_camera_command(self, sun_moon, filename):
         cam_cfg = self.config.camera
@@ -259,8 +300,16 @@ class camera:
         self.status = "exposing"
         cmd, timeout_sec = self._build_camera_command(sun_moon, filename)
 
-        switch_act_led(False)
+        paused_fans = []
+        led_switched_off = False
         try:
+            if self.fans and self._is_long_exposure():
+                paused_fans, interrupted = self._pause_fans_for_exposure()
+                if interrupted:
+                    logger.info("Camera capture aborted during fan spin-down wait")
+                    return False
+            switch_act_led(False)
+            led_switched_off = True
             logger.info("Capturing %s (%s mode): %s", os.path.basename(filename), self.mode, " ".join(cmd))
             result = subprocess.run(
                 cmd,
@@ -289,7 +338,10 @@ class camera:
             logger.error("Camera capture OS error: %s", exc)
             return False
         finally:
-            switch_act_led(True)
+            if led_switched_off:
+                switch_act_led(True)
+            if paused_fans:
+                self._resume_fans_after_exposure(paused_fans)
             self.status = "idle"
 
     def writeMetadata(self):

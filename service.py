@@ -77,6 +77,7 @@ class SkywatchService:
         self.log = log
         self.stop_event = threading.Event()
         self.meteo_sensors = []
+        self.fans = []
         self.monitors = []
         self.net_client = NetClient(token=load_api_token(cfg._json))
         self.offline_queue = OfflineQueue(default_queue_db_path(cfg._json))
@@ -116,6 +117,7 @@ class SkywatchService:
         for fan_cfg in getattr(self.config, "fans", []):
             try:
                 fan_obj = fans_mod.fan(fan_cfg)
+                self.fans.append(fan_obj)
                 temp_sensor_name = fan_cfg.get("sensor")
                 hum_sensor_name = fan_cfg.get("humiditySensor")
                 for sensor in self.meteo_sensors:
@@ -137,6 +139,7 @@ class SkywatchService:
                 self.config_path,
                 net_client=self.net_client,
                 offline_queue=self.offline_queue,
+                fans=self.fans,
             )
             if ephem is not None:
                 camera_controller.attachEphem(ephem)
@@ -208,6 +211,11 @@ class SkywatchService:
                 sensor.stopMonitor()
             except Exception as exc:
                 self.log.warning("Error stopping sensor %s: %s", getattr(sensor, "name", sensor), exc)
+        for fan_obj in self.fans:
+            try:
+                fan_obj.cleanup()
+            except Exception as exc:
+                self.log.warning("Error cleaning up fan %s: %s", getattr(fan_obj, "name", fan_obj), exc)
         self.net_client.close()
         write_led_status(self.led_file, "off")
         self.log.info("skyWATCH shutdown complete.")

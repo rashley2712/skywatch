@@ -978,6 +978,223 @@ class TestSkywatchClient(unittest.TestCase):
         core_mask = rr <= 3.0
         self.assertGreater(float(np.max(out_u8[core_mask])), 180.0)
 
+    def test_fan_pause_resume_defers_sensor_demand_and_restores_state(self):
+        pin = FakePin()
+        f = fans.fan(
+            {
+                "name": "case",
+                "GPIO": 20,
+                "tempstart": 70,
+                "tempstop": 65,
+                "humiditystart": 98,
+                "humiditystop": 95,
+                "humidityduration": 300,
+            },
+            pin_driver=pin,
+        )
+
+        # Active fan (temp demand) paused -> pin off, sensor demand deferred, resumes on demand
+        f.checkFan(75.0)
+        self.assertTrue(f.fanOn)
+        self.assertEqual(pin.writes, [True])
+
+        self.assertTrue(f.pause(reason="10s exposure"))
+        self.assertTrue(f.is_paused)
+        self.assertFalse(f.fanOn)
+        self.assertEqual(f.logData.get("status"), "paused")
+        self.assertEqual(pin.writes, [True, False])
+
+        # Sensor polls while paused must NOT turn pin on
+        f.checkFan(80.0)
+        f.checkHumidity(99.0, now=100)
+        f.checkHumidity(99.0, now=410)
+        self.assertFalse(f.fanOn)
+        self.assertEqual(pin.writes, [True, False])
+
+        # Resume restores active fan
+        self.assertTrue(f.resume())
+        self.assertFalse(f.is_paused)
+        self.assertTrue(f.fanOn)
+        self.assertEqual(f.logData.get("status"), "on")
+        self.assertEqual(pin.writes, [True, False, True])
+
+        # If all demand clears during pause, resume keeps fan OFF
+        self.assertTrue(f.pause())
+        f.checkFan(60.0)
+        f.checkHumidity(50.0, now=500)
+        self.assertFalse(f.resume())
+        self.assertFalse(f.fanOn)
+        self.assertEqual(f.logData.get("status"), "off")
+        self.assertEqual(pin.writes, [True, False, True, False])
+
+        # Fan OFF before pause + demand triggers during pause -> stays OFF until resume
+        self.assertFalse(f.pause())
+        f.checkFan(75.0)
+        self.assertFalse(f.fanOn)
+        self.assertEqual(pin.writes, [True, False, True, False])
+        self.assertTrue(f.resume())
+        self.assertTrue(f.fanOn)
+        self.assertEqual(pin.writes, [True, False, True, False, True])
+
+        # Clear demand, then verify manual on() + nested pause()/resume()
+        f.checkFan(60.0)
+        self.assertFalse(f.fanOn)
+        f.on()
+        self.assertTrue(f.fanOn)
+        self.assertTrue(f.pause())
+        self.assertFalse(f.fanOn)
+        self.assertFalse(f.pause())
+        self.assertFalse(f.resume())
+        self.assertTrue(f.is_paused)
+        self.assertFalse(f.fanOn)
+        self.assertTrue(f.resume())
+        self.assertFalse(f.is_paused)
+        self.assertTrue(f.fanOn)
+
+        f.cleanup()
+        self.assertTrue(pin.closed)
+
+    def test_camera_pauses_fans_during_long_exposure_and_skips_short_or_day(self):
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "test.cfg")
+            cfg_dict = {
+                "installPath": CLIENT_DIR,
+                "camera": {
+                    "name": "camera",
+                    "type": "imx477",
+                    "cadence": 300,
+                    "outputpath": tmpdir,
+                    "JSONpath": tmpdir,
+                    "width": 640,
+                    "height": 480,
+                    "suggestedTexp": 10.0,
+                },
+                "processor": {"cameraUploadURL": "https://skywatch.astrofarm.eu/pictureupload", "webPath": tmpdir},
+            }
+            with open(cfg_path, "wt", encoding="utf-8") as fh:
+                json.dump(cfg_dict, fh)
+            cfg_obj = config_mod.config(cfg_path)
+            cfg_obj.load()
+
+            mock_proc = MagicMock()
+            mock_proc.get_suggested_texp.return_value = 10.0
+            pin = FakePin()
+            f = fans.fan({"name": "case", "GPIO": 20, "tempstart": 70, "tempstop": 65}, pin_driver=pin)
+            cam = camera.camera(cfg_obj, CLIENT_DIR, cfg_path, processor=mock_proc, fans=[f])
+
+            # 1. Active fan + night long exposure: pauses BEFORE capture, waits settle_sec, resumes AFTER
+            f.checkFan(75.0)
+            self.assertTrue(f.fanOn)
+            states_during_run = []
+
+            def fake_run_ok(cmd, **kwargs):
+                states_during_run.append((f.fanOn, f.is_paused))
+                out_path = cmd[cmd.index("-o") + 1]
+                with open(out_path, "wb") as fh:
+                    fh.write(b"\xff\xd8\xff\xd9")
+                return MagicMock(returncode=0, stderr="", stdout="")
+
+            with patch("camera.subprocess.run", side_effect=fake_run_ok), \
+                 patch.object(cam._stop_event, "wait", return_value=False) as wait_mock:
+                ok = cam.takeImage({"night": True})
+            self.assertTrue(ok)
+            self.assertEqual(states_during_run, [(False, True)])
+            wait_mock.assert_called_once_with(cam.fan_pause_settle_sec)
+            self.assertTrue(f.fanOn)
+            self.assertFalse(f.is_paused)
+
+            # 2. Already-OFF fan + night long exposure: no settle wait, blocks mid-exposure activation, turns ON after
+            f.checkFan(60.0)
+            self.assertFalse(f.fanOn)
+            mid_exposure_state = []
+
+            def fake_run_with_spike(cmd, **kwargs):
+                f.checkFan(78.0)  # must be deferred while paused!
+                mid_exposure_state.append((f.fanOn, f.is_paused))
+                out_path = cmd[cmd.index("-o") + 1]
+                with open(out_path, "wb") as fh:
+                    fh.write(b"\xff\xd8\xff\xd9")
+                return MagicMock(returncode=0, stderr="", stdout="")
+
+            with patch("camera.subprocess.run", side_effect=fake_run_with_spike), \
+                 patch.object(cam._stop_event, "wait", return_value=False) as wait_mock:
+                ok = cam.takeImage({"night": True})
+            self.assertTrue(ok)
+            self.assertEqual(mid_exposure_state, [(False, True)])
+            wait_mock.assert_not_called()
+            self.assertTrue(f.fanOn)
+            self.assertFalse(f.is_paused)
+
+            # 3. Exception (TimeoutExpired) and failure (rc=1) still resume fan cleanly
+            with patch("camera.subprocess.run", side_effect=subprocess.TimeoutExpired(cmd="rpicam-still", timeout=70)), \
+                 patch.object(cam._stop_event, "wait", return_value=False):
+                self.assertFalse(cam.takeImage({"night": True}))
+            self.assertTrue(f.fanOn)
+            self.assertFalse(f.is_paused)
+
+            with patch("camera.subprocess.run", return_value=MagicMock(returncode=1, stderr="err", stdout="")), \
+                 patch.object(cam._stop_event, "wait", return_value=False):
+                self.assertFalse(cam.takeImage({"night": True}))
+            self.assertTrue(f.fanOn)
+            self.assertFalse(f.is_paused)
+
+            # 4. Daytime capture and ultra-short twilight exposure (< 0.5s) do NOT pause fan
+            day_states = []
+
+            def fake_run_check_unpaused(cmd, **kwargs):
+                day_states.append((f.fanOn, f.is_paused))
+                out_path = cmd[cmd.index("-o") + 1]
+                with open(out_path, "wb") as fh:
+                    fh.write(b"\xff\xd8\xff\xd9")
+                return MagicMock(returncode=0, stderr="", stdout="")
+
+            with patch("camera.subprocess.run", side_effect=fake_run_check_unpaused):
+                self.assertTrue(cam.takeImage({"night": False}))
+            mock_proc.get_suggested_texp.return_value = 0.05
+            with patch("camera.subprocess.run", side_effect=fake_run_check_unpaused):
+                self.assertTrue(cam.takeImage({"night": True}))
+            self.assertEqual(day_states, [(True, False), (True, False)])
+
+            f.cleanup()
+
+    def test_service_wires_fans_to_camera(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "svc_fan.cfg")
+            cfg_dict = {
+                "installPath": CLIENT_DIR,
+                "queueDbPath": os.path.join(tmpdir, "queue.db"),
+                "fans": [{"name": "case", "sensor": "cpu", "tempstart": 70, "tempstop": 65, "GPIO": 20}],
+                "sensors": [{"type": "CPU", "name": "cpu", "cadence": 60}],
+                "camera": {
+                    "name": "camera",
+                    "type": "imx477",
+                    "cadence": 300,
+                    "outputpath": tmpdir,
+                    "JSONpath": tmpdir,
+                    "width": 640,
+                    "height": 480,
+                },
+            }
+            with open(cfg_path, "wt", encoding="utf-8") as fh:
+                json.dump(cfg_dict, fh)
+            cfg_obj = config_mod.config(cfg_path)
+            cfg_obj.load()
+
+            fake_pin = FakePin()
+            log = service.configure_logging(as_service=False, debug=False)
+            svc = service.SkywatchService(cfg_obj, cfg_path, log)
+            with patch("fans.OutputPin", return_value=fake_pin):
+                svc.setup()
+
+            self.assertEqual(len(svc.fans), 1)
+            cam_monitors = [m for m in svc.monitors if isinstance(m, camera.camera)]
+            self.assertEqual(len(cam_monitors), 1)
+            self.assertEqual(cam_monitors[0].fans, svc.fans)
+            svc.stop()
+            self.assertTrue(fake_pin.closed)
+
 
 if __name__ == "__main__":
     unittest.main()

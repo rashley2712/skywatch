@@ -1,3 +1,4 @@
+import contextlib
 import logging
 import threading
 import time
@@ -112,6 +113,8 @@ class fan:
         self._temp_demand = False
         self._humidity_demand = False
         self._humidity_high_since = None
+        self._pause_count = 0
+        self._resume_manual = False
         self._cleaned_up = False
         self.logData = {"status": "unknown"}
 
@@ -135,8 +138,21 @@ class fan:
                 self.stopTemperature,
             )
 
+    @property
+    def is_paused(self):
+        with self._lock:
+            return self._pause_count > 0
+
     def _apply_demand_locked(self, reason):
-        desired = self._temp_demand or self._humidity_demand
+        desired = self._temp_demand or self._humidity_demand or self._resume_manual
+        if self._pause_count > 0:
+            if self.fanOn is True:
+                self._pin.write(False)
+                self.fanOn = False
+            if desired:
+                self.logData = {"status": "paused"}
+                logger.info("%s: fan '%s' activation deferred while paused", reason, self.name)
+            return
         if desired:
             if self.fanOn is not True:
                 logger.info("%s: turning ON fan '%s'", reason, self.name)
@@ -149,6 +165,57 @@ class fan:
                 self._pin.write(False)
                 self.fanOn = False
                 self.logData = {"status": "off"}
+
+    def pause(self, reason="long exposure"):
+        """Pause fan operation (e.g. during a long camera exposure).
+
+        Returns True if the fan was actively spinning when paused, False otherwise.
+        """
+        with self._lock:
+            if self._cleaned_up:
+                return False
+            was_running = self.fanOn is True
+            if self._pause_count == 0:
+                self._resume_manual = was_running and not (self._temp_demand or self._humidity_demand)
+            self._pause_count += 1
+            if was_running:
+                logger.info("Pausing fan '%s' (%s)", self.name, reason)
+                self._pin.write(False)
+                self.fanOn = False
+                self.logData = {"status": "paused"}
+            return was_running
+
+    def resume(self, reason="exposure complete"):
+        """Release one pause lock and restore fan state if demand is active.
+
+        Returns True if the fan is running after resume, False otherwise.
+        """
+        with self._lock:
+            if self._pause_count == 0:
+                return False
+            self._pause_count -= 1
+            if self._pause_count > 0 or self._cleaned_up:
+                return False
+            should_run = self._temp_demand or self._humidity_demand or self._resume_manual
+            self._resume_manual = False
+            if should_run:
+                if self.fanOn is not True:
+                    logger.info("Resuming fan '%s' (%s)", self.name, reason)
+                    self._pin.write(True)
+                    self.fanOn = True
+                    self.logData = {"status": "on"}
+                return True
+            if self.logData.get("status") == "paused":
+                self.logData = {"status": "off"}
+            return False
+
+    @contextlib.contextmanager
+    def paused(self, reason="long exposure"):
+        was_running = self.pause(reason=reason)
+        try:
+            yield was_running
+        finally:
+            self.resume()
 
     def checkFan(self, temp):
         if temp is None or temp <= -100:
@@ -215,19 +282,32 @@ class fan:
 
     def on(self):
         with self._lock:
+            if self._cleaned_up:
+                return
+            if self._pause_count > 0:
+                self._resume_manual = True
+                self.logData = {"status": "paused"}
+                return
             self._pin.write(True)
             self.fanOn = True
             self.logData = {"status": "on"}
 
     def off(self):
         with self._lock:
+            self._resume_manual = False
             self._pin.write(False)
             self.fanOn = False
             self.logData = {"status": "off"}
 
     def flip(self):
         with self._lock:
+            if self._cleaned_up:
+                return
+            if self._pause_count > 0:
+                self._resume_manual = not self._resume_manual
+                return
             if self.fanOn:
+                self._resume_manual = False
                 self._pin.write(False)
                 self.fanOn = False
                 self.logData = {"status": "off"}
@@ -244,6 +324,8 @@ class fan:
             self._temp_demand = False
             self._humidity_demand = False
             self._humidity_high_since = None
+            self._pause_count = 0
+            self._resume_manual = False
             self._pin.close()
             self.fanOn = False
             self.logData = {"status": "off"}
